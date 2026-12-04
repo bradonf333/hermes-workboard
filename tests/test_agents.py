@@ -295,27 +295,146 @@ def test_not_long_waits(env):
         assert env.ag.long_wait(cmd) == (False, None)
 
 
-def test_stale_threshold_and_long_wait_exemption(env):
-    st = env.ag.is_stale
-    assert st(14 * 60, 15, "terminal(ls)", True) == (False, False)
-    assert st(15 * 60, 15, "terminal(ls)", True) == (True, False)
-    assert st(20 * 60, 15, "terminal(sleep 595)", True) == (False, True)  # inside sleep + threshold
-    assert st(26 * 60, 15, "terminal(sleep 595)", True) == (True, True)  # overran its own sleep by 15 min
-    assert st(69 * 60, 15, "terminal(gh run watch 1)", True) == (False, True)  # unbounded wait never stale
-    assert st(20 * 60, 15, "terminal(sleep 595)", False) == (True, False)  # the sleep returned: quiet since then = stale
+def test_classify_states_and_long_wait_exemption(env):
+    c = env.ag.classify
+    assert c(14 * 60, 15, 45, "terminal(ls)", True) == "active"
+    assert c(15 * 60, 15, 45, "terminal(ls)", True) == "quiet"
+    assert c(44 * 60, 15, 45, "terminal(ls)", True) == "quiet"
+    assert c(45 * 60, 15, 45, "terminal(ls)", True) == "stuck"
+    assert c(5 * 60, 15, 45, "terminal(sleep 595)", True) == "waiting"  # inside its own sleep
+    assert c(20 * 60, 15, 45, "terminal(sleep 595)", True) == "waiting"  # overran by 10m: under quiet
+    assert c(26 * 60, 15, 45, "terminal(sleep 595)", True) == "quiet"  # overran by 16m
+    assert c(56 * 60, 15, 45, "terminal(sleep 595)", True) == "stuck"  # overran by 46m
+    assert c(600 * 60, 15, 45, "terminal(gh run watch 1)", True) == "waiting"  # unbounded wait beats both
+    assert c(600 * 60, 15, 45, "process_manage(wait proc_1)", True) == "waiting"
+    assert c(20 * 60, 15, 45, "terminal(sleep 595)", False) == "quiet"  # the sleep returned: quiet since then
+
+
+def test_classify_none_means_never(env):
+    c = env.ag.classify
+    assert c(10 * 3600, None, None, "terminal(ls)", True) == "active"
+    assert c(10 * 3600, 15, None, "terminal(ls)", True) == "quiet"  # yellow only, never red
+    assert c(10 * 3600, None, 30, "terminal(ls)", True) == "stuck"
+    assert c(20 * 60, None, 30, "terminal(ls)", True) == "active"
+
+
+def test_global_thresholds_and_legacy_setting(env):
+    g = env.ag.global_thresholds
+    assert g() == (15, 45)
+    env.settings.update({"agent_quiet_minutes": 10, "agent_stuck_minutes": 25})
+    assert g() == (10, 25)
+    env.settings.update({"agent_quiet_minutes": 0, "agent_stuck_minutes": None})
+    assert g() == (None, 45)  # 0 = never; unset = default
+    env.settings.clear()
+    env.settings["agent_stale_minutes"] = 60  # 0.2.0's single threshold = stuck
+    assert g() == (15, 60)
+    env.settings["agent_stale_minutes"] = 10  # below the quiet default: red only, as in 0.2.0
+    assert g() == (None, 10)
+    env.settings["agent_stuck_minutes"] = 50  # the new setting wins over the legacy one
+    assert g() == (15, 50)
+    env.settings.clear()
+    env.settings["agent_stale_minutes"] = "20"
+    assert g() == (15, 20)
+
+
+def test_global_threshold_validation(env):
+    env.settings.update({"agent_quiet_minutes": 30, "agent_stuck_minutes": 20})
+    errs = []
+    assert env.ag.global_thresholds(errs) == (None, 20) and "must be less than" in errs[0]
+    env.settings.update({"agent_quiet_minutes": "soon", "agent_stuck_minutes": -3})
+    errs = []
+    assert env.ag.global_thresholds(errs) == (15, 45) and len(errs) == 2
+    _, ferrs = env.ag.flows()
+    assert len(ferrs) == 2  # shown in the Flows panel
+
+
+def test_default_code_flow_thresholds(env):
+    fl, errs = env.ag.flows()
+    th = {s["id"]: (s["quiet_after"], s["stuck_after"]) for s in fl[0]["stages"]}
+    assert errs == [] and th == {"queued": (None, None), "coding": (15, 30), "self_review": (20, 45), "ci": (40, 75),
+                                 "in_review": (None, None), "fixing": (15, 30), "done": (None, None)}
+    assert [(s["quiet_after"], s["stuck_after"]) for s in fl[1]["stages"]] == [(15, 45), (15, 45)]  # fallback: globals
+    env.settings.update({"agent_quiet_minutes": 5, "agent_stuck_minutes": 9})
+    fl, _ = env.ag.flows()
+    assert fl[0]["stages"][1]["stuck_after"] == 30 and fl[1]["stages"][0]["stuck_after"] == 9
+
+
+TH_FLOWS = [{"id": "t", "label": "T", "match": ["TT-*"], "stages": [
+    {"id": "own", "quiet_after": 40, "stuck_after": 75},
+    {"id": "inherit"},
+    {"id": "half", "stuck_after": 90},
+    {"id": "human", "quiet_after": None, "stuck_after": None},
+    {"id": "zero", "quiet_after": 0, "stuck_after": 0},
+    {"id": "low", "stuck_after": 10},
+    {"id": "done"}]}]
+
+
+def test_step_thresholds_override_globals(env):
+    env.settings["flows"] = TH_FLOWS
+    fl, errs = env.ag.flows()
+    th = {s["id"]: (s["quiet_after"], s["stuck_after"], s["quiet_custom"], s["stuck_custom"]) for s in fl[0]["stages"]}
+    assert errs == []
+    assert th["own"] == (40, 75, True, True) and th["inherit"] == (15, 45, False, False)
+    assert th["half"] == (15, 90, False, True)
+    assert th["human"] == (None, None, True, True) and th["zero"] == (None, None, True, True)
+    assert th["low"] == (None, 10, False, True)  # inherited quiet can't come after red
+    env.settings["flows"] = "- id: y\n  stages:\n    - {id: a, quiet_after: 5, stuck_after: ~}\n"
+    fl, errs = env.ag.flows()
+    assert errs == [] and (fl[0]["stages"][0]["quiet_after"], fl[0]["stages"][0]["stuck_after"]) == (5, None)
+
+
+def test_step_threshold_validation(env):
+    env.settings["flows"] = [{"id": "v", "stages": [
+        {"id": "a", "quiet_after": 30, "stuck_after": 30}, {"id": "b", "quiet_after": "x"},
+        {"id": "c", "stuck_after": -1}, {"id": "d", "quiet_after": True}]}]
+    fl, errs = env.ag.flows()
+    st = {s["id"]: (s["quiet_after"], s["stuck_after"]) for s in fl[0]["stages"]}
+    assert len(errs) == 4 and "quiet_after (30) must be less than stuck_after (30)" in errs[0]
+    assert st == {"a": (None, 30), "b": (15, 45), "c": (15, 45), "d": (15, 45)}  # bad values fall back, flow still works
+
+
+def test_board_states_use_the_steps_thresholds(env):
+    env.settings["flows"] = TH_FLOWS
+    write_deleg(env.live, "deleg_a", [
+        {"goal": "Build TT-1", "idle": 20, "events": [(20, "tool", "-> terminal(npm test)")]},  # inherit: quiet (15/45)
+        {"goal": "Build TT-2", "idle": 50, "events": [(50, "tool", "-> terminal(npm test)")]},  # inherit: stuck
+        {"goal": "Build TT-3", "idle": 50, "events": [(50, "tool", "-> terminal(npm test)")]},  # own 40/75: quiet
+        {"goal": "Build TT-4", "idle": 300, "events": [(300, "tool", "-> terminal(npm test)")]},  # human: never
+        {"goal": "Build TT-5", "idle": 300, "events": [(300, "tool", "-> terminal(gh run watch 9)")]},  # waiting
+        {"goal": "Build TT-6", "idle": 2, "events": [(2, "tool", "-> terminal(ls)")]}])  # active
+    for i, st in ((1, "inherit"), (2, "inherit"), (3, "own"), (4, "human"), (5, "inherit"), (6, "inherit")):
+        env.ag.report_stage(st, key=f"TT-{i}")
+    d = run(env)
+    k = by_key(d)
+    assert {x: k[x]["state"] for x in k} == {"TT-1": "quiet", "TT-2": "stuck", "TT-3": "quiet", "TT-4": "active",
+                                             "TT-5": "waiting", "TT-6": "active"}
+    assert k["TT-2"]["stale"] and k["TT-1"]["quiet"] and not k["TT-1"]["stale"] and k["TT-5"]["waiting"]
+    assert (k["TT-3"]["quiet_after"], k["TT-3"]["stuck_after"]) == (40, 75) and k["TT-4"]["stuck_after"] is None
+    assert d["need_look"] == 1 and d["quiet_count"] == 2  # header counts only red
+    assert (d["quiet_minutes"], d["stuck_minutes"], d["stale_minutes"]) == (15, 45, 45)
+    st = d["flows"][0]["stages"][0]
+    assert st["quiet_after"] == 40 and "_hints" not in json.dumps(d)
 
 
 def test_stale_and_waiting_in_board(env):
-    env.settings["agent_stale_minutes"] = 10
+    env.settings["flows"] = FLOWS  # no step thresholds: globals
+    env.settings["agent_stale_minutes"] = 10  # legacy setting still works as the stuck minutes
     write_deleg(env.live, "deleg_a", [
-        {"goal": "Build ABC-1", "idle": 12, "events": [(12, "tool", "-> terminal(npm test)")]},
-        {"goal": "Build ABC-2", "idle": 12, "events": [(12, "tool", "-> terminal(sleep 595 + 1 command)")]},
-        {"goal": "Build ABC-3", "idle": 12, "events": [(13, "tool", "-> terminal(gh pr checks 3 --watch)")]}])
+        {"goal": "Build WEB-1", "idle": 12, "events": [(12, "tool", "-> terminal(npm test)")]},
+        {"goal": "Build WEB-2", "idle": 12, "events": [(12, "tool", "-> terminal(sleep 595 + 1 command)")]},
+        {"goal": "Build WEB-3", "idle": 12, "events": [(13, "tool", "-> terminal(gh pr checks 3 --watch)")]}])
     d = run(env)
     k = by_key(d)
-    assert k["ABC-1"]["stale"] and not k["ABC-2"]["stale"] and k["ABC-2"]["waiting"]
-    assert k["ABC-3"]["ci"] and not k["ABC-3"]["stale"]
-    assert d["need_look"] == 1 and d["stale_minutes"] == 10
+    assert k["WEB-1"]["stale"] and not k["WEB-2"]["stale"] and k["WEB-2"]["waiting"]
+    assert k["WEB-3"]["ci"] and not k["WEB-3"]["stale"]
+    assert d["need_look"] == 1 and d["stale_minutes"] == 10 and d["quiet_minutes"] is None
+
+
+def test_finished_agents_never_alarm(env):
+    write_deleg(env.live, "deleg_a", [{"goal": "Build ABC-1", "status": "failed", "idle": 300,
+                                       "events": [(300, "tool", "-> terminal(ls)")]}], completed=NOW - timedelta(hours=5))
+    a = by_key(run(env))["ABC-1"]
+    assert a["state"] == "finished" and not a["stale"] and not a["quiet"]
 
 
 # ---------------------------------------------------------------- finished window
@@ -335,9 +454,9 @@ def test_finished_window(env):
 
 def test_settings_clamped_and_defaults(env):
     ag = env.ag
-    assert (ag.stale_minutes(), ag.finished_hours(), ag.poll_seconds(), ag.agents_enabled(), ag.badges_enabled()) == (15, 12, 15, True, True)
+    assert (ag.global_thresholds(), ag.finished_hours(), ag.poll_seconds(), ag.agents_enabled(), ag.badges_enabled()) == ((15, 45), 12, 15, True, True)
     env.settings.update({"agent_poll_seconds": 1, "agent_stale_minutes": "x", "agents_tab": "off", "agent_badges": False})
-    assert (ag.poll_seconds(), ag.stale_minutes(), ag.agents_enabled(), ag.badges_enabled()) == (5, 15, False, False)
+    assert (ag.poll_seconds(), ag.global_thresholds(), ag.agents_enabled(), ag.badges_enabled()) == (5, (15, 45), False, False)
 
 
 # ---------------------------------------------------------------- self-reported stages

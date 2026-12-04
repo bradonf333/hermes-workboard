@@ -1,6 +1,6 @@
 name: workboard
 label: Workboard
-version: 0.2.0
+version: 0.3.0
 author: Bradon Fredrickson
 homepage: https://github.com/bradonf333/hermes-workboard
 license: MIT
@@ -61,13 +61,19 @@ config_schema:
     default: []
     label: Flows
     description: >
-      Your agents' workflows as JSON: [{"id", "label", "match": ["ABC-*"], "stages": [{"id", "label", "hints": ["regex"]}]}].
-      Empty = the built-in Code flow. Agents that match no flow use a Running / Done flow. See the README.
-  agent_stale_minutes:
+      Your agents' workflows as JSON: [{"id", "label", "match": ["ABC-*"], "stages": [{"id", "label", "hints": ["regex"],
+      "quiet_after": 20, "stuck_after": 45}]}]. quiet_after / stuck_after (minutes, null = never) override the two
+      settings below for that step. Empty = the built-in Code flow. Agents that match no flow use a Running / Done flow. See the README.
+  agent_quiet_minutes:
     type: int
     default: 15
-    label: Flag an agent after (minutes idle)
-    description: No transcript activity for this long marks it "stuck?". Known long waits (sleep, process wait, gh run watch) don't count.
+    label: Yellow "quiet" after (minutes idle)
+    description: No transcript activity for this long turns an agent yellow. 0 = never. Steps can set their own quiet_after. Known long waits (sleep, process wait, gh run watch) don't count.
+  agent_stuck_minutes:
+    type: int
+    default: 45
+    label: Red "stuck?" after (minutes idle)
+    description: No activity for this long turns it red and counts it in "need a look". 0 = never. Must be more than the quiet minutes. Steps can set their own stuck_after.
   agent_finished_hours:
     type: int
     default: 12

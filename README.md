@@ -18,7 +18,8 @@ it stands without opening Jira.
   in the steps of a flow you define (Queued → Coding → Self review → Waiting
   on CI → ...). Read-only. [More below](#agents-tab).
 - **Agent badges on the Board.** A Jira card an agent is working on shows
-  `🤖 Self review · 45m` (red when it looks stuck, "agent finished" after).
+  `🤖 Self review · 45m` (yellow when it's gone quiet, red when it looks
+  stuck, "agent finished" after).
 - **Asana** tasks assigned to you, sorted by due date, under both views
   (optional, collapsible).
 - **Ticket drawer.** Click a card for the description, subtasks and comments,
@@ -59,7 +60,8 @@ update the page.
 | Agents tab | on | The read-only Agents view (works without Jira) |
 | Agent badges on the board | on | Agent step on matching Jira cards |
 | Flows | empty = built-in Code flow | Your flows, as JSON ([format](#your-own-flows)) |
-| Flag an agent after (minutes idle) | 15 | "stuck?" after this long without transcript activity |
+| Yellow "quiet" after (minutes idle) | 15 | Yellow after this long without transcript activity; 0 = never. Steps can override ([thresholds](#idle-alerts-quiet-and-stuck)) |
+| Red "stuck?" after (minutes idle) | 45 | Red, and counted in "need a look"; 0 = never. Must be more than the quiet minutes |
 | Keep finished agents for (hours) | 12 | Finished agents stay in Done this long |
 | Agents refresh (seconds) | 15 | Only while the Agents tab or the Board is on screen |
 | Card key pattern | `[A-Z][A-Z0-9]+-\d+` | Regex that finds the ticket key in an agent's task |
@@ -93,17 +95,20 @@ finished in the last 12 hours:
 - **Tabs per flow, columns = that flow's steps.** Each card: the ticket key
   (found in the agent's task with the key pattern; otherwise `#<PR>` or a
   short title), the title, time in the current step, the last tool call, a PR
-  chip, **CI running**, and **stuck? 20m idle** with a red edge when nothing
-  happened for 15 minutes. A green dot = active.
+  chip, **CI running**, and an idle state: a green dot = active, **quiet
+  18m** with a yellow edge, **stuck? 47m** with a red edge
+  ([thresholds](#idle-alerts-quiet-and-stuck)).
 - **Long waits aren't "stuck".** If the agent's current tool call is a known
   long wait (`sleep N`, `timeout N ...`, `process_manage(wait ...)`,
-  `gh run watch`, `gh pr checks --watch`), it shows as waiting until it
-  overruns its own duration by the idle threshold.
-- **Click a card** for its step timeline (current step + time), its recent
-  tool calls (newest first), PR / flow / running-time chips. Read-only: to
+  `gh run watch`, `gh pr checks --watch`), it shows as waiting for the wait's
+  own duration (forever when it has none); only the overrun counts.
+- **Click a card** for its step timeline (current step + time), the step's
+  thresholds and current state, its recent tool calls (newest first), PR /
+  flow / running-time chips. Read-only: to
   steer or stop an agent, go back to the chat that started it. The page has
   no stop or steer controls on purpose.
-- The header says `N agents running · M need a look` (stuck or failed).
+- The header says `N agents running · M need a look · K quiet`: only red
+  (stuck or failed) agents need a look; quiet ones are listed apart.
 - Only tool-call one-liners reach the page (Hermes already redacts
   credentials in them); assistant text, results and summaries don't.
 
@@ -137,12 +142,12 @@ what's active and has **Copy as JSON** to start from it.
     "match": ["APP-*", "WEB-*"],
     "start": "coding",
     "stages": [
-      {"id": "queued", "label": "Queued"},
-      {"id": "coding", "label": "Coding"},
-      {"id": "self_review", "label": "Self review", "hints": ["pytest|npm test"]},
-      {"id": "ci", "label": "Waiting on CI", "hints": ["gh pr checks", "gh run watch"]},
-      {"id": "in_review", "label": "In review"},
-      {"id": "fixing", "label": "Fixing PR comments"},
+      {"id": "queued", "label": "Queued", "quiet_after": null, "stuck_after": null},
+      {"id": "coding", "label": "Coding", "quiet_after": 15, "stuck_after": 30},
+      {"id": "self_review", "label": "Self review", "hints": ["pytest|npm test"], "quiet_after": 20, "stuck_after": 45},
+      {"id": "ci", "label": "Waiting on CI", "hints": ["gh pr checks", "gh run watch"], "quiet_after": 40, "stuck_after": 75},
+      {"id": "in_review", "label": "In review", "quiet_after": null, "stuck_after": null},
+      {"id": "fixing", "label": "Fixing PR comments", "quiet_after": 15, "stuck_after": 30},
       {"id": "done", "label": "Done"}
     ]
   },
@@ -168,11 +173,42 @@ what's active and has **Copy as JSON** to start from it.
 - `hints` (optional): regexes matched against tool-call one-liners like
   `terminal(gh pr checks 42 --watch)`.
 - `start` (optional): the step for a running agent that hasn't reported yet.
+- `quiet_after` / `stuck_after` (optional): idle minutes before this step
+  turns yellow / red ([below](#idle-alerts-quiet-and-stuck)).
 - A broken flow or regex is skipped and listed in **⚙ Flows**; the rest keep
   working.
 
 From a terminal: `hermes config set plugins.entries.workboard.settings.flows
 '<json>'`, or edit it in Settings.
+
+### Idle alerts: quiet and stuck
+
+"Idle" = no new line in the agent's transcript. A running agent is:
+
+| State | Looks like | When |
+|---|---|---|
+| active | green dot | idle less than the step's `quiet_after` |
+| waiting | `waiting` chip | its current tool call is a known long wait (see above) |
+| quiet | yellow edge, `quiet 18m`, yellow badge | idle at least `quiet_after` |
+| stuck | red edge, `stuck? 47m`, red badge, counted in "need a look" | idle at least `stuck_after` |
+
+- Each step's `quiet_after` / `stuck_after` win; a step without them uses the
+  settings **Yellow "quiet" after** (15) and **Red "stuck?" after** (45). The
+  Other agents flow always uses the settings.
+- `null` or `0` = that alarm never fires in this step. Set both to `null` on
+  steps that wait on people (In review, Waiting on author) so they never
+  alarm. A step can set just one; the other comes from the settings.
+- `quiet_after` must be less than `stuck_after`. If both are set on a step and
+  they aren't, the step keeps only the red alarm and **⚙ Flows** lists the
+  error. An inherited quiet that isn't below the step's stuck is dropped
+  quietly.
+- The built-in Code flow uses Coding 15/30, Self review 20/45, Waiting on CI
+  40/75, Fixing PR comments 15/30, and no alarms for Queued, In review and
+  Done.
+- **Upgrading from 0.2.0:** if you set the old "Flag an agent after (minutes
+  idle)" (`agent_stale_minutes`) and not the new red setting, its value is
+  used as the red threshold (and yellow is skipped when the quiet minutes
+  aren't below it). Set the new settings to stop using it.
 
 **Split setup** (Desktop on one computer, gateway on another): the
 transcripts and the `agent_stage` store live on the gateway machine, which is

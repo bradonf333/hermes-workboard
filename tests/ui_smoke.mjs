@@ -23,6 +23,8 @@ dom.window.setInterval = globalThis.setInterval
 dom.window.clearInterval = globalThis.clearInterval
 let hidden = false
 Object.defineProperty(dom.window.document, 'visibilityState', { configurable: true, get: () => (hidden ? 'hidden' : 'visible') })
+const copied = []
+Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { userAgent: 'node', clipboard: { writeText: async t => { copied.push(t) } } } })
 const agentTimers = () => [...timers.values()].filter(t => t.ms === 15000)
 const React = req('react')
 const { createRoot } = req('react-dom/client')
@@ -46,30 +48,35 @@ const plugin = (await import(pathToFileURL(join(tmp, 'plugin.mjs')).href)).defau
 
 // ---- fake backend
 const iso = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString()
-const state = { jira: false, asana: true, agents: true, badges: true, agentsFail: false, noAgents: false, version: '0.2.0' }
+const state = { jira: false, asana: true, agents: true, badges: true, agentsFail: false, noAgents: false, version: '0.3.0' }
 const steps = ids => ids.map(([id, label]) => ({ id, label }))
+const CODE_TH = { queued: [null, null], coding: [15, 30], self_review: [20, 45], ci: [40, 75], in_review: [null, null], fixing: [15, 30], done: [null, null] }
 const CODE = steps([['queued', 'Queued'], ['coding', 'Coding'], ['self_review', 'Self review'], ['ci', 'Waiting on CI'], ['in_review', 'In review'], ['fixing', 'Fixing PR comments'], ['done', 'Done']])
+  .map(s => ({ ...s, quiet_after: CODE_TH[s.id][0], stuck_after: CODE_TH[s.id][1], quiet_custom: true, stuck_custom: true }))
 const timeline = (flowSteps, cur) => flowSteps.map((s, i) => ({ ...s, state: i < flowSteps.findIndex(x => x.id === cur) ? 'done' : s.id === cur ? 'current' : 'todo' }))
 const agent = (id, key, stage, extra = {}) => {
   const fl = extra.flow === 'rev' ? REV : CODE
   return { id, key, title: `${key} work`, goal: `Build ${key}: the full goal text`, status: 'running', finished: false, failed: false, flow: extra.flow || 'code', flow_label: extra.flow === 'rev' ? 'Reviews' : 'Code',
     stage, stage_label: fl.find(s => s.id === stage).label, stage_source: 'reported', note: '', started: iso(90), last_activity: iso(1), running_min: 90, stage_min: 28, idle_min: 1,
-    stale: false, waiting: false, ci: false, pr: null, last_action: 'terminal(npm test)',
+    state: 'active', stale: false, quiet: false, waiting: false, quiet_after: (CODE_TH[stage] || [15, 45])[0], stuck_after: (CODE_TH[stage] || [15, 45])[1],
+    ci: false, pr: null, last_action: 'terminal(npm test)',
     actions: [{ at: '2026-12-04T12:58:00', text: 'terminal(npm test)' }, { at: '2026-12-04T12:50:00', text: 'read_file(src/a.ts)' }], timeline: timeline(fl, stage), ...extra }
 }
 const REV = steps([['reading', 'Reading'], ['testing', 'Testing'], ['done', 'Done']])
 const agentsData = () => ({
-  enabled: true, badges: state.badges, poll_seconds: 15, stale_minutes: 15, finished_hours: 12, flow_errors: [], errors: [],
-  flows: [{ id: 'code', label: 'Code', match: ['*'], stages: CODE.map(s => (s.id === 'ci' ? { ...s, hints: ['gh pr checks'] } : s)) }, { id: 'rev', label: 'Reviews', match: ['RV-*'], stages: REV }, { id: 'default', label: 'Other agents', match: ['*'], stages: steps([['running', 'Running'], ['done', 'Done']]) }],
+  enabled: true, badges: state.badges, poll_seconds: 15, quiet_minutes: 15, stuck_minutes: 45, stale_minutes: 45, finished_hours: 12, errors: [],
+  flow_errors: ["flow 'x' step 'a': quiet_after (30) must be less than stuck_after (30); quiet ignored"],
+  flows: [{ id: 'code', label: 'Code', match: ['*'], stages: CODE.map(s => (s.id === 'ci' ? { ...s, hints: ['gh pr checks'] } : s)) }, { id: 'rev', label: 'Reviews', match: ['RV-*'], stages: REV.map(s => ({ ...s, quiet_after: 15, stuck_after: 45, quiet_custom: false, stuck_custom: false })) }, { id: 'default', label: 'Other agents', match: ['*'], stages: steps([['running', 'Running'], ['done', 'Done']]).map(s => ({ ...s, quiet_after: 15, stuck_after: 45 })) }],
   agents: state.noAgents ? [] : [
     agent('d6:0', 'ABC-2', 'done', { finished: true, status: 'completed' }), // an earlier run on the same ticket
     agent('d1:0', 'ABC-2', 'coding', { ci: false }),
-    agent('d2:0', 'ABC-3', 'self_review', { stale: true, idle_min: 69, stage_min: 45, pr: '#620', stage_source: 'hint' }),
+    agent('d2:0', 'ABC-3', 'self_review', { state: 'stuck', stale: true, idle_min: 69, stage_min: 45, pr: '#620', stage_source: 'hint' }),
+    agent('d7:0', 'ABC-4', 'fixing', { state: 'quiet', quiet: true, idle_min: 18, stage_min: 25 }),
     agent('d3:0', 'ABC-5', 'done', { finished: true, status: 'completed', pr: '#616' }),
     agent('d4:0', 'RV-1', 'reading', { flow: 'rev' }),
-    agent('d5:0', 'ABC-9', 'ci', { ci: true, pr: '#619', waiting: true })
+    agent('d5:0', 'ABC-9', 'ci', { ci: true, pr: '#619', state: 'waiting', waiting: true })
   ],
-  running: state.noAgents ? 0 : 4, need_look: state.noAgents ? 0 : 1
+  running: state.noAgents ? 0 : 5, need_look: state.noAgents ? 0 : 1, quiet_count: state.noAgents ? 0 : 1
 })
 const card = (key, title, column, extra = {}) => ({ key, title, column, status: column, type: 'Story', priority: 'Major', points: 3, epic: 'Platform — core', sprint: 'S24', done: column === 'Done', url: `https://j/browse/${key}`, ...extra })
 const board = {
@@ -124,7 +131,7 @@ const root = createRoot(document.getElementById('root'))
 await act(async () => root.render(page.render()))
 await flush()
 check(text().includes('Connect Jira'), 'no Jira -> setup screen')
-check(storage.get('seenVersion') === '0.2.0', 'fresh install: What\'s new marked as seen')
+check(storage.get('seenVersion') === '0.3.0', 'fresh install: What\'s new marked as seen')
 await click(byText('button', 'Show agents'))
 check(document.querySelector('[data-agents-view]') && document.querySelectorAll('[data-stage]').length === 7, 'Agents tab works without Jira')
 await click(document.querySelector('[data-tab="board"]'))
@@ -145,11 +152,13 @@ check(storage.get('view') === 'board', 'Board view remembered')
 // agent badges (mockup E) + header
 const badge = k => document.querySelector(`[data-card="${k}"] [data-agent-badge]`)
 check(badge('ABC-2')?.textContent === '🤖 Coding · 28m', `running agent badge on its card, over an older finished run (${badge('ABC-2')?.textContent})`)
-check(badge('ABC-3')?.textContent.includes('idle 1h 9m') && badge('ABC-3').getAttribute('data-tone') === 'bad', 'stale agent badge is red with idle time')
+check(badge('ABC-3')?.textContent === '🤖 Self review · 45m · stuck? 1h 9m' && badge('ABC-3').getAttribute('data-tone') === 'bad', `stuck agent badge is red with idle time (${badge('ABC-3')?.textContent})`)
+check(badge('ABC-4')?.textContent === '🤖 Fixing PR comments · 25m · quiet 18m' && badge('ABC-4').getAttribute('data-tone') === 'quiet', `quiet agent badge is yellow (${badge('ABC-4')?.textContent})`)
 check(badge('ABC-2')?.getAttribute('data-tone') === 'run' && badge('ABC-5')?.getAttribute('data-tone') === 'ok', 'badge tones: running / finished')
 check(badge('ABC-5')?.textContent === '🤖 agent finished · PR #616', 'finished agent badge')
-check(!badge('ABC-1') && !badge('ABC-4'), 'no badge without a matching agent')
-check(text().includes('4 agents running · 1 needs a look'), 'header: N agents running · M need a look')
+check(!badge('ABC-1'), 'no badge without a matching agent')
+check(document.querySelector('[data-agents-summary]')?.textContent === '5 agents running · 1 needs a look', `header counts only stuck agents (${document.querySelector('[data-agents-summary]')?.textContent})`)
+check(document.querySelector('[data-quiet-count]')?.textContent === '· 1 quiet', 'header: quiet agents as a muted extra')
 check(!document.querySelector('[data-whats-new]'), "no What's new banner after a fresh install")
 check(agentTimers().length === 1, 'Board view polls agents (badges)')
 calls.length = 0
@@ -165,7 +174,8 @@ await flush()
 check(agentTimers().length === 1, 'visible again: polling resumes')
 await click(badge('ABC-3'))
 check(document.querySelector('[data-agent-drawer="d2:0"]') && !document.querySelector('[data-drawer]'), 'badge click opens the agent drawer (not the ticket)')
-check(text().includes('no activity 1h 9m') && text().includes('step guessed from tool calls'), 'agent drawer: stale + source chips')
+check(document.querySelector('[data-state-chip="stuck"]')?.textContent === 'stuck? no activity 1h 9m' && text().includes('step guessed from tool calls'), 'agent drawer: stuck state + source chips')
+check(document.querySelector('[data-thresholds]')?.textContent === 'Self review: quiet after 20m · stuck after 45m', `agent drawer: the step's thresholds (${document.querySelector('[data-thresholds]')?.textContent})`)
 await act(async () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' })))
 await flush()
 check(!document.querySelector('[data-agent-drawer]'), 'Esc closes the agent drawer')
@@ -216,24 +226,37 @@ check(!document.querySelector('[data-asana="11"]') && storage.get('asanaOpen') =
 // ---- Agents tab (mockup D)
 await click(document.querySelector('[data-tab="agents"]'))
 check(storage.get('view') === 'agents' && agentTimers().length === 1, 'Agents tab remembered + polling')
-check([...document.querySelectorAll('[data-flow-tab]')].map(e => e.textContent).join('|') === 'Code5|Reviews1', 'flow tabs with counts (empty fallback hidden)')
+check([...document.querySelectorAll('[data-flow-tab]')].map(e => e.textContent).join('|') === 'Code6|Reviews1', 'flow tabs with counts (empty fallback hidden)')
 check([...document.querySelectorAll('[data-stage]')].map(e => e.getAttribute('data-stage')).join() === 'queued,coding,self_review,ci,in_review,fixing,done', 'columns = the flow\'s steps')
 const inStage = st => [...document.querySelectorAll(`[data-stage="${st}"] [data-agent]`)].map(e => e.getAttribute('data-agent'))
 check(inStage('coding').join() === 'd1:0' && inStage('self_review').join() === 'd2:0' && inStage('done').join() === 'd6:0,d3:0' && inStage('ci').join() === 'd5:0', 'agents land in their step')
 const card2 = document.querySelector('[data-agent="d2:0"]')
-check(card2.style.borderLeft.includes('229, 83, 75') || card2.style.borderLeft.includes('e5534b'), 'stale agent: red left edge')
-check(card2.querySelector('[data-dot="stale"]') && document.querySelector('[data-agent="d1:0"] [data-dot="active"]'), 'red dot when stale, green when active')
-check(card2.textContent.includes('stuck? 1h 9m idle') && card2.textContent.includes('PR #620'), 'stale chip + PR chip')
+const card7 = document.querySelector('[data-agent="d7:0"]')
+const card1 = document.querySelector('[data-agent="d1:0"]')
+check(card2.style.borderLeft.includes('229, 83, 75') || card2.style.borderLeft.includes('e5534b'), 'stuck agent: red left edge')
+check(card7.style.borderLeft.includes('212, 160, 23') || card7.style.borderLeft.includes('d4a017'), `quiet agent: yellow left edge (${card7.style.borderLeft})`)
+check(!card1.style.borderLeft.includes('212, 160, 23') && !card1.style.borderLeft.includes('229, 83, 75'), 'active agent: no alarm edge')
+check(card2.getAttribute('data-state') === 'stuck' && card7.getAttribute('data-state') === 'quiet' && card1.getAttribute('data-state') === 'active' && document.querySelector('[data-agent="d5:0"]').getAttribute('data-state') === 'waiting', 'card states: stuck / quiet / active / waiting')
+check(card2.querySelector('[data-dot="stuck"]') && card7.querySelector('[data-dot="quiet"]') && card1.querySelector('[data-dot="active"]'), 'dots: red stuck, yellow quiet, green active')
+check(card2.querySelector('[data-stale]')?.textContent === 'stuck? 1h 9m' && card2.textContent.includes('PR #620') && !card2.querySelector('[data-quiet]'), 'stuck chip + PR chip')
+check(card7.querySelector('[data-quiet]')?.textContent === 'quiet 18m' && !card7.querySelector('[data-stale]'), 'quiet chip (yellow), no stuck chip')
+check(!card1.querySelector('[data-quiet]') && !card1.querySelector('[data-stale]'), 'active agent: no idle chips')
+check(document.querySelector('[data-agent="d5:0"]').textContent.includes('CI running') && !document.querySelector('[data-agent="d5:0"] [data-stale]'), 'waiting agent: no stuck chip')
 check(document.querySelector('[data-agent="d5:0"]').textContent.includes('CI running'), 'CI running chip')
 check(document.querySelector('[data-agent="d1:0"] [data-last]')?.textContent === '› terminal(npm test)', 'last action in monospace line')
 check(document.querySelector('[data-agent="d3:0"]').textContent.includes('✓ done'), 'finished agent marked done')
 await click(document.querySelector('[data-agent="d1:0"]'))
 const dr = document.querySelector('[data-agent-drawer="d1:0"]')
+check(dr.querySelector('[data-state-chip="active"]') && dr.querySelector('[data-thresholds]')?.textContent === 'Coding: quiet after 15m · stuck after 30m', 'drawer: active state + thresholds')
 check(dr && dr.textContent.includes('Build ABC-2: the full goal text') && dr.textContent.includes('Code flow') && dr.textContent.includes('running 1h 30m'), 'drawer: goal + flow + running time')
 check([...dr.querySelectorAll('[data-step]')].map(e => e.getAttribute('data-state')).join() === 'done,current,todo,todo,todo,todo,todo' && dr.querySelector('[data-state="current"]').textContent.includes('Coding · 28m'), 'drawer timeline: current step + time')
 check([...dr.querySelectorAll('[data-action]')].map(e => e.textContent).join('|') === '12:58terminal(npm test)|12:50read_file(src/a.ts)', 'drawer: recent actions newest first')
 check(dr.querySelector('[data-readonly-note]')?.textContent === 'Read-only. To steer or stop this agent, go back to the chat that started it.', 'drawer says it is read-only')
 check(![...dr.querySelectorAll('button')].some(b => /stop|cancel|steer|kill/i.test(b.textContent)), 'drawer has no stop/steer controls')
+await act(async () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' })))
+await flush()
+await click(card7)
+check(document.querySelector('[data-state-chip="quiet"]')?.textContent === 'quiet · no activity 18m', 'drawer: quiet state chip')
 await act(async () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' })))
 await flush()
 await click(document.querySelector('[data-flow-tab="rev"]'))
@@ -244,6 +267,15 @@ await click(byText('button', 'Flows'))
 const fp = document.querySelector('[data-flows-panel]')
 check(fp && [...fp.querySelectorAll('[data-flow]')].map(e => e.getAttribute('data-flow')).join() === 'code,rev,default', 'flows panel lists every flow')
 check(fp.textContent.includes('Matches cards: RV-*') && fp.textContent.includes('gh pr checks') && fp.textContent.includes('self_review'), 'flows panel: patterns, hints, step ids')
+const thr = id => fp.querySelector(`[data-flow="code"] [data-step-thresholds="${id}"]`)?.textContent
+check(thr('ci') === 'quiet 40m · stuck 1h 15m' && thr('coding') === 'quiet 15m · stuck 30m' && thr('in_review') === 'no alarm', `flows panel: quiet/stuck per step (${thr('ci')} | ${thr('in_review')})`)
+check(fp.querySelector('[data-flow="rev"] [data-step-thresholds="reading"]')?.textContent === 'quiet 15m · stuck 45m', 'flows panel: steps without their own use the globals')
+check(fp.querySelector('[data-global-thresholds]')?.textContent.includes('quiet after 15m · stuck after 45m'), 'flows panel: global thresholds')
+check(fp.querySelector('[data-flow-errors]')?.textContent.includes('quiet_after (30) must be less than stuck_after (30)'), 'flows panel: threshold config errors')
+await click(byText('button', 'Copy as JSON'))
+const cj = JSON.parse(copied.at(-1) || '[]')
+const cjStep = (f, id) => cj.find(x => x.id === f)?.stages.find(x => x.id === id)
+check(cjStep('code', 'ci')?.quiet_after === 40 && cjStep('code', 'ci')?.stuck_after === 75 && cjStep('code', 'in_review')?.stuck_after === null && !('quiet_after' in (cjStep('rev', 'reading') || { quiet_after: 1 })), 'Copy as JSON keeps step thresholds (only the ones set on the step)')
 await click(byText('button', 'Edit in plugin settings'))
 check(notes.some(n => n[0] === 'nav' && n[1].includes('plugin=workboard')), 'flows panel points to plugin settings')
 await act(async () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' })))
@@ -256,17 +288,17 @@ await click(byText('button', 'Refresh'))
 check(document.querySelector('[data-agents-empty]')?.textContent.includes('No agents running'), 'empty state: No agents running')
 check(text().includes('0 agents running'), 'header with zero agents')
 state.agentsFail = true
-state.version = '0.3.0'
+state.version = '0.4.0'
 storage.delete('seenVersion') // an upgrader from 0.1.0 never stored one
 await act(async () => root.unmount())
 const root2 = createRoot(document.getElementById('root'))
 await act(async () => root2.render(page.render()))
 await flush()
 check(document.querySelector('[data-agents-error]')?.textContent.includes("Couldn't load agents: transcripts unreadable"), 'error state when /agents fails')
-check(document.querySelector('[data-panel-update]')?.textContent.includes('0.3.0'), 'panel update note when the gateway is newer')
-check(document.querySelector('[data-whats-new]')?.textContent.includes('0.2.0'), "What's new banner for upgraders")
+check(document.querySelector('[data-panel-update]')?.textContent.includes('0.4.0'), 'panel update note when the gateway is newer')
+check(document.querySelector('[data-whats-new]')?.textContent.includes('0.3.0') && document.querySelector('[data-whats-new]').textContent.includes('quiet'), "What's new banner for upgraders")
 await click(byText('button', 'Dismiss'))
-check(!document.querySelector('[data-whats-new]') && storage.get('seenVersion') === '0.2.0', "What's new dismissed (remembered)")
+check(!document.querySelector('[data-whats-new]') && storage.get('seenVersion') === '0.3.0', "What's new dismissed (remembered)")
 
 // badges switched off in settings
 state.agentsFail = false
@@ -274,7 +306,7 @@ state.noAgents = false
 await click(document.querySelector('[data-tab="board"]'))
 await act(async () => agentTimers()[0].fn())
 await flush()
-check(document.querySelectorAll('[data-agent-badge]').length === 3, 'badges render on the Board after the Agents tab')
+check(document.querySelectorAll('[data-agent-badge]').length === 4, 'badges render on the Board after the Agents tab')
 state.badges = false
 await act(async () => agentTimers()[0].fn())
 await flush()

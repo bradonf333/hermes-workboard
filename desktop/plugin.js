@@ -7,7 +7,8 @@
  *  - Focus: what's in flight (In Progress / Code Review style columns), what just moved
  *    (Jira history + notes the agent left), and a compact rest-of-board.
  *  - Agents: Hermes's delegated agents as cards in the steps of your flows. Read-only:
- *    nothing here stops or steers an agent.
+ *    nothing here stops or steers an agent. Idle agents turn yellow ("quiet") and then
+ *    red ("stuck?") after per-step thresholds from the flow config.
  * Asana tasks sit under Board and Focus. All data comes from the gateway via ctx.rest.
  */
 import { Button, Codicon, Input, PALETTE_AREA, ROUTES_AREA, SIDEBAR_NAV_AREA, host } from '@hermes/plugin-sdk'
@@ -16,7 +17,7 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'workboard'
 const PAGE = '/workboard'
-const VERSION = '0.2.0'
+const VERSION = '0.3.0'
 const CHANGELOG = 'https://github.com/bradonf333/hermes-workboard/blob/main/CHANGELOG.md'
 const POLL_MS = 2 * 60 * 1000
 const FRESH_MS = 24 * 60 * 60 * 1000 // notes/moves younger than this glow
@@ -77,9 +78,13 @@ const GLOW = '#2fe39a'
 const RED = 'var(--ui-red, #e5534b)'
 const OK = '#3fb27f'
 const WARN = '#e0a63a'
+// Idle alarms: tinted fills keep text readable in dark and light themes; edges/dots use the solid colour.
+const QUIET = '#d4a017'
+const STUCK = '#e5534b'
+const TINT = { quiet: 'rgba(212, 160, 23, 0.16)', stuck: 'rgba(229, 83, 75, 0.16)', ok: 'rgba(63, 178, 127, 0.14)' }
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
 const chipStyle = tone => {
-  const c = { ok: OK, warn: WARN, bad: '#e5534b', acc: JIRA }[tone]
+  const c = { ok: OK, warn: WARN, bad: STUCK, quiet: QUIET, acc: JIRA }[tone]
   return {
     display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 10.5, padding: '1px 7px', borderRadius: 10, whiteSpace: 'nowrap',
     background: c ? `color-mix(in srgb, ${c} 17%, transparent)` : 'var(--ui-bg-secondary)', color: c ? `color-mix(in srgb, ${c} 75%, var(--ui-text-primary))` : 'var(--ui-text-tertiary)'
@@ -109,13 +114,26 @@ function Tabs({ value, onChange, agents }) {
   })
 }
 
+// ------------------------------------------------------------------ idle state
+
+/** 'active' | 'waiting' | 'quiet' | 'stuck' | 'finished'. A 0.2.0 gateway sends only stale/waiting. */
+const agentState = a => a.state || (a.finished ? 'finished' : a.stale ? 'stuck' : a.waiting ? 'waiting' : 'active')
+const dotColor = st => (st === 'stuck' ? STUCK : st === 'quiet' ? QUIET : OK)
+/** "quiet after 40m · stuck after 75m" for a step (null = never). */
+const thresholdText = (q, s) => {
+  if (q == null && s == null) return 'no idle alarm in this step'
+  return [q != null ? `quiet after ${mins(q)}` : 'never quiet', s != null ? `stuck after ${mins(s)}` : 'never stuck'].join(' · ')
+}
+const stepThresholds = (q, s) => (q == null && s == null ? 'no alarm' : `${q != null ? `quiet ${mins(q)}` : 'no quiet'} · ${s != null ? `stuck ${mins(s)}` : 'no stuck'}`)
+
 // ------------------------------------------------------------------ cards
 
 function AgentBadge({ a, onOpenAgent }) {
-  const tone = a.stale || a.failed ? 'bad' : a.finished ? 'ok' : null
+  const st = agentState(a)
+  const tone = st === 'stuck' || a.failed ? 'bad' : st === 'quiet' ? 'quiet' : a.finished ? 'ok' : null
   const label = a.finished
     ? (a.failed ? `agent ${a.status}` : `agent finished${a.pr ? ` · PR ${a.pr}` : ''}`)
-    : `${a.stage_label} · ${mins(a.stage_min)}${a.stale ? ` · idle ${mins(a.idle_min)}` : a.waiting ? ' · waiting' : ''}`
+    : `${a.stage_label} · ${mins(a.stage_min)}${st === 'stuck' ? ` · stuck? ${mins(a.idle_min)}` : st === 'quiet' ? ` · quiet ${mins(a.idle_min)}` : st === 'waiting' ? ' · waiting' : ''}`
   return jsxs('div', {
     'data-agent-badge': a.key,
     'data-tone': tone || 'run',
@@ -123,10 +141,10 @@ function AgentBadge({ a, onOpenAgent }) {
     onClick: e => { e.stopPropagation(); onOpenAgent(a.id) },
     style: {
       display: 'flex', alignItems: 'center', gap: 6, marginTop: 7, padding: '3px 8px', borderRadius: 6, fontSize: 11, cursor: 'pointer',
-      background: tone === 'bad' ? 'color-mix(in srgb, #e5534b 16%, transparent)' : tone === 'ok' ? 'color-mix(in srgb, #3fb27f 14%, transparent)' : 'var(--ui-bg-secondary)',
+      background: tone === 'bad' ? TINT.stuck : tone === 'quiet' ? TINT.quiet : tone === 'ok' ? TINT.ok : 'var(--ui-bg-secondary)',
       color: 'var(--ui-text-secondary)'
     },
-    children: [!a.finished && jsx(Dot, { color: a.stale ? '#e5534b' : OK }), `🤖 ${label}`]
+    children: [!a.finished && jsx(Dot, { color: dotColor(st) }), `🤖 ${label}`]
   })
 }
 
@@ -333,9 +351,11 @@ const agentsByKey = agents => {
 }
 
 function AgentCard({ a, onOpen }) {
-  const edge = a.stale || a.failed ? '#e5534b' : a.finished ? OK : JIRA
+  const st = agentState(a)
+  const edge = st === 'stuck' || a.failed ? STUCK : st === 'quiet' ? QUIET : a.finished ? OK : JIRA
   return jsxs('div', {
     'data-agent': a.id,
+    'data-state': st,
     onClick: () => onOpen(a.id),
     title: a.goal,
     style: { background: 'var(--ui-bg-elevated)', border: S.border, borderLeft: `3px solid ${edge}`, borderRadius: 8, padding: '8px 10px', cursor: 'pointer', fontSize: 12.5 },
@@ -343,7 +363,7 @@ function AgentCard({ a, onOpen }) {
       jsxs('div', {
         style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 },
         children: [
-          !a.finished && jsx('span', { 'data-dot': a.stale ? 'stale' : 'active', children: jsx(Dot, { color: a.stale ? '#e5534b' : OK }) }),
+          !a.finished && jsx('span', { 'data-dot': st, children: jsx(Dot, { color: dotColor(st) }) }),
           jsx('span', { style: { color: JIRA, fontWeight: 600 }, children: a.key }),
           jsx('span', { style: { flex: 1 } }),
           jsx('span', { style: S.faint, title: a.finished ? 'total running time' : 'time in this step', children: mins(a.finished ? a.running_min : a.stage_min) })
@@ -356,8 +376,9 @@ function AgentCard({ a, onOpen }) {
         children: [
           a.pr && jsx(Chip, { tone: 'acc', children: `PR ${a.pr}` }),
           a.ci && jsx(Chip, { tone: 'warn', children: 'CI running' }),
-          a.waiting && !a.ci && !a.stale && jsx(Chip, { children: 'waiting' }),
-          a.stale && jsx(Chip, { tone: 'bad', 'data-stale': true, children: `stuck? ${mins(a.idle_min)} idle` }),
+          st === 'waiting' && !a.ci && jsx(Chip, { children: 'waiting' }),
+          st === 'quiet' && jsx(Chip, { tone: 'quiet', 'data-quiet': true, children: `quiet ${mins(a.idle_min)}` }),
+          st === 'stuck' && jsx(Chip, { tone: 'bad', 'data-stale': true, children: `stuck? ${mins(a.idle_min)}` }),
           a.finished && !a.failed && jsx(Chip, { tone: 'ok', children: '✓ done' }),
           a.failed && jsx(Chip, { tone: 'bad', children: a.status })
         ]
@@ -435,6 +456,13 @@ const useEsc = onClose => useEffect(() => {
 
 function AgentDrawer({ a, onClose }) {
   useEsc(onClose)
+  const st = agentState(a)
+  const stateChip = {
+    stuck: { tone: 'bad', text: `stuck? no activity ${mins(a.idle_min)}` },
+    quiet: { tone: 'quiet', text: `quiet · no activity ${mins(a.idle_min)}` },
+    waiting: { text: 'in a long wait' },
+    active: { tone: 'ok', text: 'active' }
+  }[st]
   return jsxs('div', {
     'data-agent-drawer': a.id,
     style: drawerStyle,
@@ -450,12 +478,12 @@ function AgentDrawer({ a, onClose }) {
         a.pr && jsx(Chip, { tone: 'acc', children: `PR ${a.pr}` }),
         jsx(Chip, { children: `${a.flow_label} flow` }),
         jsx(Chip, { children: a.finished ? `ran ${mins(a.running_min)}` : `running ${mins(a.running_min)}` }),
-        a.stale && jsx(Chip, { tone: 'bad', children: `no activity ${mins(a.idle_min)}` }),
-        a.waiting && !a.stale && jsx(Chip, { children: 'in a long wait' }),
+        stateChip && jsx(Chip, { tone: stateChip.tone, 'data-state-chip': st, children: stateChip.text }),
         a.ci && jsx(Chip, { tone: 'warn', children: 'CI running' }),
         a.failed && jsx(Chip, { tone: 'bad', children: a.status }),
         jsx(Chip, { title: 'How the step was decided', children: a.stage_source === 'reported' ? 'step reported by the agent' : a.stage_source === 'hint' ? 'step guessed from tool calls' : 'no step reported' })
       ] }),
+      !a.finished && 'stuck_after' in a && jsx('div', { 'data-thresholds': true, style: { ...S.muted, fontSize: 11.5, marginTop: 8 }, children: `${a.stage_label}: ${thresholdText(a.quiet_after, a.stuck_after)}` }),
       a.note && jsx('div', { style: { color: GLOW, marginTop: 10 }, children: `● ${a.note}` }),
       jsx('div', {
         'data-timeline': true,
@@ -485,7 +513,12 @@ function AgentDrawer({ a, onClose }) {
 function FlowsPanel({ data, onClose }) {
   useEsc(onClose)
   const flows = data?.flows || []
-  const userJson = JSON.stringify(flows.filter(f => f.id !== 'default').map(f => ({ id: f.id, label: f.label, match: f.match, stages: f.stages.map(s => (s.hints?.length ? { id: s.id, label: s.label, hints: s.hints } : { id: s.id, label: s.label })) })), null, 2)
+  const stepJson = s => ({
+    id: s.id, label: s.label, ...(s.hints?.length ? { hints: s.hints } : {}),
+    ...(s.quiet_custom ? { quiet_after: s.quiet_after } : {}), ...(s.stuck_custom ? { stuck_after: s.stuck_after } : {})
+  })
+  const userJson = JSON.stringify(flows.filter(f => f.id !== 'default').map(f => ({ id: f.id, label: f.label, match: f.match, ...(f.start ? { start: f.start } : {}), stages: f.stages.map(stepJson) })), null, 2)
+  const gq = data?.quiet_minutes, gs = data?.stuck_minutes ?? data?.stale_minutes
   const copy = async () => {
     try { await navigator.clipboard.writeText(userJson); host.notify({ kind: 'success', message: 'Flows JSON copied' }) } catch (e) { host.notify({ kind: 'error', message: errText(e) }) }
   }
@@ -500,7 +533,7 @@ function FlowsPanel({ data, onClose }) {
       ] }),
       jsxs('div', { style: { ...S.muted, fontSize: 12, margin: '8px 0 12px', lineHeight: 1.5 }, children: [
         'Each flow is a list of steps. Agents report a step id with the ', jsx('code', { children: 'agent_stage' }), ' tool; if one never reports, a step\'s hints (regexes) are matched against its recent tool calls. Cards match a flow by key pattern; anything unmatched uses the Other agents flow. ',
-        `Flagged "stuck?" after ${data?.stale_minutes ?? 15} min without activity (long waits excepted).`
+        jsx('span', { 'data-global-thresholds': true, children: `Idle agents turn yellow ("quiet") and then red ("stuck?"). Steps without their own quiet_after / stuck_after use the settings: ${thresholdText(gq, gs)}. Long waits (sleep, process wait, gh run watch) don't count.` })
       ] }),
       data?.flow_errors?.length > 0 && jsx('div', { 'data-flow-errors': true, style: { color: RED, fontSize: 12, marginBottom: 10 }, children: data.flow_errors.map((e, i) => jsx('div', { children: e }, i)) }),
       ...flows.map(f => jsxs('div', {
@@ -512,6 +545,12 @@ function FlowsPanel({ data, onClose }) {
           ...f.stages.map(st => jsxs('div', {
             style: { display: 'flex', gap: 8, alignItems: 'baseline', padding: '4px 6px', borderRadius: 6, background: 'var(--ui-bg-elevated)', margin: '3px 0' },
             children: [jsx('span', { style: { flex: 1, color: 'var(--ui-text-primary)' }, children: st.label }),
+              'stuck_after' in st && jsx('span', {
+                'data-step-thresholds': st.id,
+                title: st.quiet_custom || st.stuck_custom ? 'Set on this step' : 'From the global quiet/stuck settings',
+                style: { fontSize: 10.5, whiteSpace: 'nowrap', color: st.quiet_custom || st.stuck_custom ? 'var(--ui-text-secondary)' : 'var(--ui-text-quaternary)' },
+                children: stepThresholds(st.quiet_after, st.stuck_after)
+              }),
               st.hints?.length > 0 && jsx('span', { style: { fontFamily: MONO, fontSize: 10.5, ...S.faint, maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: st.hints.join('  |  '), children: st.hints.join(' | ') }),
               jsx('code', { style: { fontSize: 11, ...S.muted }, children: st.id })]
           }, st.id))
@@ -532,7 +571,7 @@ function WhatsNew({ onDismiss }) {
     style: { display: 'flex', alignItems: 'center', gap: 10, margin: '10px 16px 0', padding: '8px 12px', borderRadius: 8, fontSize: 12.5, background: `color-mix(in srgb, ${JIRA} 14%, transparent)`, color: 'var(--ui-text-secondary)' },
     children: [
       jsx(Codicon, { name: 'sparkle', size: 14 }),
-      jsxs('span', { style: { flex: 1 }, children: [jsx('b', { children: `Workboard ${VERSION}: ` }), 'a read-only Agents tab shows what your delegated agents are doing, step by step, and Jira cards they work on get an agent badge. Set up your own flows in the plugin settings.'] }),
+      jsxs('span', { style: { flex: 1 }, children: [jsx('b', { children: `Workboard ${VERSION}: ` }), 'idle agents now turn yellow ("quiet") before red ("stuck?"), and each flow step can set its own quiet_after / stuck_after minutes (or none, for steps that wait on people). See ⚙ Flows.'] }),
       jsx(Button, { size: 'sm', variant: 'ghost', onClick: () => openUrl(CHANGELOG), children: 'Changelog' }),
       jsx(Button, { size: 'sm', variant: 'ghost', onClick: onDismiss, children: 'Dismiss' })
     ]
@@ -685,7 +724,9 @@ function Workboard() {
 
   if (!status) return jsx('div', { style: { padding: 20, ...S.faint }, children: 'Loading…' })
   const needsPanelUpdate = status.version && semver(status.version, VERSION) > 0
+  // Only red (stuck) or failed agents "need a look"; yellow ones are a muted extra.
   const agentsHeader = ag.data && agentsOn && `${ag.data.running} agent${ag.data.running === 1 ? '' : 's'} running${ag.data.need_look ? ` · ${ag.data.need_look} need${ag.data.need_look === 1 ? 's' : ''} a look` : ''}`
+  const quietCount = (agentsOn && ag.data?.quiet_count) || 0
   const setup = !status.jira && shownView !== 'agents'
 
   return jsxs('div', {
@@ -697,6 +738,7 @@ function Workboard() {
           jsx('div', { style: { fontSize: 15, fontWeight: 600, color: 'var(--ui-text-primary)' }, children: 'Workboard' }),
           data && shownView !== 'agents' && jsx('span', { style: { ...S.muted, fontSize: 12 }, children: `${data.board.name} · ${data.cards.length} tickets · updated ${ago(data.fetched_at)}` }),
           agentsHeader && jsx('span', { 'data-agents-summary': true, style: { ...S.muted, fontSize: 12 }, children: agentsHeader }),
+          agentsHeader && quietCount > 0 && jsx('span', { 'data-quiet-count': quietCount, style: { ...S.faint, fontSize: 12, marginLeft: -8 }, children: `· ${quietCount} quiet` }),
           jsx('span', { style: { flex: 1 } }),
           (status.jira || agentsOn) && jsx(Tabs, { value: shownView, onChange: changeView, agents: agentsOn }),
           shownView !== 'agents' && status.jira && jsx('div', { style: { width: 220 }, children: jsx(Input, { placeholder: 'Search tickets…', value: filter, onChange: e => setFilter(e.target.value) }) }),

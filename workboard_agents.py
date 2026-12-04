@@ -30,7 +30,9 @@ except ImportError:  # loaded standalone (tests, the panel backend)
     import workboard_core as core
 
 DEFAULT_KEY_REGEX = r"[A-Z][A-Z0-9]+-\d+"
-DEFAULT_STALE_MIN = 15
+DEFAULT_QUIET_MIN = 15  # idle this long: yellow "quiet"
+DEFAULT_STUCK_MIN = 45  # idle this long: red "stuck?"
+MAX_THRESHOLD_MIN = 7 * 24 * 60
 DEFAULT_FINISHED_H = 12
 DEFAULT_POLL_S = 15
 STAGE_TTL_DAYS = 7  # same retention as Hermes's live transcripts
@@ -41,16 +43,16 @@ STAGE_RE = re.compile(r"^[a-z0-9][a-z0-9_\-]{0,39}$")
 # Shipped default: generic, one software flow for every agent. Users replace it in Settings.
 DEFAULT_FLOWS = [
     {"id": "code", "label": "Code", "match": ["*"], "start": "coding", "stages": [
-        {"id": "queued", "label": "Queued"},
-        {"id": "coding", "label": "Coding"},
-        {"id": "self_review", "label": "Self review"},
-        {"id": "ci", "label": "Waiting on CI", "hints": [r"gh pr checks", r"gh run watch"]},
-        {"id": "in_review", "label": "In review"},
-        {"id": "fixing", "label": "Fixing PR comments"},
-        {"id": "done", "label": "Done"},
+        {"id": "queued", "label": "Queued", "quiet_after": None, "stuck_after": None},
+        {"id": "coding", "label": "Coding", "quiet_after": 15, "stuck_after": 30},
+        {"id": "self_review", "label": "Self review", "quiet_after": 20, "stuck_after": 45},
+        {"id": "ci", "label": "Waiting on CI", "hints": [r"gh pr checks", r"gh run watch"], "quiet_after": 40, "stuck_after": 75},
+        {"id": "in_review", "label": "In review", "quiet_after": None, "stuck_after": None},
+        {"id": "fixing", "label": "Fixing PR comments", "quiet_after": 15, "stuck_after": 30},
+        {"id": "done", "label": "Done", "quiet_after": None, "stuck_after": None},
     ]},
 ]
-# Always appended: catches agents no user flow matches.
+# Always appended: catches agents no user flow matches. Uses the global quiet/stuck minutes.
 FALLBACK_FLOW = {"id": "default", "label": "Other agents", "match": ["*"], "stages": [
     {"id": "running", "label": "Running"}, {"id": "done", "label": "Done"}]}
 
@@ -93,8 +95,69 @@ def badges_enabled() -> bool:
     return _bool("agent_badges", True)
 
 
-def stale_minutes() -> int:
-    return _int("agent_stale_minutes", DEFAULT_STALE_MIN, 1, 24 * 60)
+def _minutes(raw, where: str):
+    """A threshold in minutes: positive int, or None = never (null / 0). Raises ValueError when invalid."""
+    if raw is None or raw == "" or raw == 0:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{where}: must be a number of minutes or null")
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{where}: must be a number of minutes or null, not {raw!r}")
+    if v < 0 or v != v:
+        raise ValueError(f"{where}: can't be negative")
+    if v == 0:
+        return None
+    return min(MAX_THRESHOLD_MIN, max(1, int(round(v))))
+
+
+def global_thresholds(errors: list | None = None) -> tuple[int | None, int | None]:
+    """(quiet, stuck) minutes from settings; None = never. A legacy ``agent_stale_minutes`` (0.2.0's
+    single threshold) counts as the stuck minutes when ``agent_stuck_minutes`` isn't set."""
+    errors = [] if errors is None else errors
+    s = core._plugin_settings()
+    has = lambda k: s.get(k) not in (None, "")
+    quiet, stuck = DEFAULT_QUIET_MIN, DEFAULT_STUCK_MIN
+    if has("agent_stuck_minutes"):
+        try:
+            stuck = _minutes(s["agent_stuck_minutes"], "Setting 'stuck minutes'")
+        except ValueError as e:
+            errors.append(str(e))
+    elif has("agent_stale_minutes"):
+        try:
+            stuck = _minutes(s["agent_stale_minutes"], "Setting 'stale minutes'")
+        except ValueError as e:
+            errors.append(str(e))
+    if has("agent_quiet_minutes"):
+        try:
+            quiet = _minutes(s["agent_quiet_minutes"], "Setting 'quiet minutes'")
+        except ValueError as e:
+            errors.append(str(e))
+        if quiet is not None and stuck is not None and quiet >= stuck:
+            errors.append(f"Settings: quiet minutes ({quiet}) must be less than stuck minutes ({stuck}); quiet ignored")
+            quiet = None
+    elif quiet is not None and stuck is not None and quiet >= stuck:
+        quiet = None  # legacy single threshold (or a low stuck setting): red only, like 0.2.0
+    return quiet, stuck
+
+
+def resolve_thresholds(stage: dict, g_quiet, g_stuck, where: str, errors: list) -> dict:
+    """A step's effective thresholds: its own ``quiet_after`` / ``stuck_after`` when present (null/0 =
+    never), else the global settings. Both set on the step with quiet >= stuck is a config error."""
+    out = {"quiet_after": g_quiet, "stuck_after": g_stuck, "quiet_custom": False, "stuck_custom": False}
+    for k, flag in (("quiet_after", "quiet_custom"), ("stuck_after", "stuck_custom")):
+        if k in stage:
+            try:
+                out[k], out[flag] = _minutes(stage[k], f"{where}: {k}"), True
+            except ValueError as e:
+                errors.append(str(e))
+    q, st = out["quiet_after"], out["stuck_after"]
+    if q is not None and st is not None and q >= st:
+        if out["quiet_custom"] and out["stuck_custom"]:
+            errors.append(f"{where}: quiet_after ({q}) must be less than stuck_after ({st}); quiet ignored")
+        out["quiet_after"] = None  # yellow can't come after red
+    return out
 
 
 def finished_hours() -> int:
@@ -133,7 +196,7 @@ def _raw_flows():
     return raw or None
 
 
-def _clean_flow(f, i: int, errors: list) -> dict | None:
+def _clean_flow(f, i: int, errors: list, g: tuple = (DEFAULT_QUIET_MIN, DEFAULT_STUCK_MIN)) -> dict | None:
     if not isinstance(f, dict):
         errors.append(f"flow #{i + 1}: not an object")
         return None
@@ -160,8 +223,9 @@ def _clean_flow(f, i: int, errors: list) -> dict | None:
             except re.error as e:
                 errors.append(f"flow '{fid}' step '{s['id']}': bad hint {h!r} ({e})")
         seen.add(s["id"])
+        th = resolve_thresholds(s, g[0], g[1], f"flow '{fid}' step '{s['id']}'", errors)
         stages.append({"id": s["id"], "label": str(s.get("label") or s["id"])[:40], "hints": [h.pattern for h in hints],
-                       "_hints": hints})
+                       **th, "_hints": hints})
     if not stages:
         errors.append(f"flow '{fid}': needs at least one step")
         return None
@@ -174,19 +238,21 @@ def _clean_flow(f, i: int, errors: list) -> dict | None:
 def flows() -> tuple[list[dict], list[str]]:
     """Effective flows (user's or the shipped default) + the fallback, and any config errors."""
     errors: list[str] = []
+    g = global_thresholds(errors)
     try:
         raw = _raw_flows()
     except ValueError as e:
-        raw, errors = None, [str(e)]
+        raw = None
+        errors.append(str(e))
     if raw is not None and not isinstance(raw, list):
         errors.append("Flows setting must be a list of flows")
         raw = None
     src = raw if raw else DEFAULT_FLOWS
-    out = [f for f in (_clean_flow(f, i, errors) for i, f in enumerate(src)) if f]
+    out = [f for f in (_clean_flow(f, i, errors, g) for i, f in enumerate(src)) if f]
     if raw and not out:
-        out = [_clean_flow(f, i, []) for i, f in enumerate(DEFAULT_FLOWS)]
+        out = [_clean_flow(f, i, [], g) for i, f in enumerate(DEFAULT_FLOWS)]
     if not any(f["id"] == FALLBACK_FLOW["id"] for f in out):
-        out.append(_clean_flow(FALLBACK_FLOW, len(out), errors))
+        out.append(_clean_flow(FALLBACK_FLOW, len(out), errors, g))
     return out, errors
 
 
@@ -326,15 +392,21 @@ def long_wait(cmd: str) -> tuple[bool, int | None]:
     return False, None
 
 
-def is_stale(idle_s: float, stale_min: int, last_tool: str | None, in_progress: bool) -> tuple[bool, bool]:
-    """(stale, waiting). A tool call still running that is a known long wait is 'waiting', not stale,
-    until it overruns its declared duration by the stale threshold."""
+def classify(idle_s: float, quiet: int | None, stuck: int | None, last_tool: str | None, in_progress: bool) -> str:
+    """'active' | 'waiting' | 'quiet' | 'stuck' for a running agent idle ``idle_s`` seconds.
+    A tool call still running that is a known long wait is 'waiting' for its declared duration
+    (forever when unbounded); past that, only the overrun counts toward quiet/stuck.
+    quiet/stuck None = that alarm never fires in this step."""
     waiting, secs = long_wait(last_tool or "") if in_progress else (False, None)
-    if idle_s < stale_min * 60:
-        return False, waiting
-    if waiting and (secs is None or idle_s < secs + stale_min * 60):
-        return False, True
-    return True, waiting
+    if waiting:
+        if secs is None or idle_s < secs:
+            return "waiting"
+        idle_s -= secs
+    if stuck is not None and idle_s >= stuck * 60:
+        return "stuck"
+    if quiet is not None and idle_s >= quiet * 60:
+        return "quiet"
+    return "waiting" if waiting else "active"
 
 
 def hint_stage(events: list[dict], flow: dict) -> tuple[str | None, datetime | None]:
@@ -503,8 +575,9 @@ def _agent(deleg: str, manifest: dict, task: dict, ctx: dict) -> dict | None:
         stage, since = flow["start"], started
     since = since or started
     end = done_at or now
-    stale, waiting = (False, False) if finished else is_stale(idle_s, ctx["stale_min"], last_tool, in_progress)
     cur = ids.index(stage)
+    step = flow["stages"][cur]
+    state = "finished" if finished else classify(idle_s, step["quiet_after"], step["stuck_after"], last_tool, in_progress)
     pr = info["pr"] or (re.search(r"PR\s*#(\d+)", goal) or [None, None])[1]
     return {
         "id": tid, "delegation_id": deleg, "index": idx, "key": key, "title": short_title(goal, key), "goal": goal[:500],
@@ -514,7 +587,8 @@ def _agent(deleg: str, manifest: dict, task: dict, ctx: dict) -> dict | None:
         "started": started.isoformat(timespec="seconds"), "last_activity": last.isoformat(timespec="seconds"),
         "finished_at": done_at.isoformat(timespec="seconds") if done_at else None,
         "running_min": _fmt_min((end - started).total_seconds()), "stage_min": _fmt_min((end - since).total_seconds()),
-        "idle_min": _fmt_min(idle_s), "stale": stale, "waiting": waiting,
+        "idle_min": _fmt_min(idle_s), "state": state, "stale": state == "stuck", "quiet": state == "quiet",
+        "waiting": state == "waiting", "quiet_after": step["quiet_after"], "stuck_after": step["stuck_after"],
         "ci": bool(not finished and last_tool and CI_RE.search(last_tool)),
         "pr": f"#{pr}" if pr else None, "last_action": last_tool,
         "actions": [{"at": e["at"].isoformat(timespec="seconds"), "text": e["text"][:240]} for e in reversed(tools[-RECENT_ACTIONS:])],
@@ -528,8 +602,9 @@ def agents(now: datetime | None = None) -> dict:
     """Every running agent + agents finished within the window, grouped by flow. Never raises for bad files."""
     fl, flow_errors = flows()
     root = live_root()
+    g_quiet, g_stuck = global_thresholds()
     ctx = {"root": root, "now": now or datetime.now(), "flows": fl, "key_rx": key_regex(), "stages": load_stages(),
-           "stale_min": stale_minutes(), "finished_h": finished_hours()}
+           "finished_h": finished_hours()}
     out, errors = [], []
     try:
         dirs = [d for d in root.iterdir() if d.is_dir()] if root.is_dir() else []
@@ -562,9 +637,13 @@ def agents(now: datetime | None = None) -> dict:
     running = [a for a in out if not a["finished"]]
     return {
         "enabled": agents_enabled(), "badges": badges_enabled(), "poll_seconds": poll_seconds(),
-        "stale_minutes": ctx["stale_min"], "finished_hours": ctx["finished_h"],
+        "quiet_minutes": g_quiet, "stuck_minutes": g_stuck,
+        "stale_minutes": g_stuck or 0,  # 0.2.0 panels read this
+        "finished_hours": ctx["finished_h"],
         "flows": [public_flow(f) for f in fl], "flow_errors": flow_errors,
         "agents": out, "running": len(running),
+        # Only red (stuck) and failed agents need a look; quiet (yellow) ones are counted apart.
         "need_look": sum(1 for a in out if a["stale"] or a["failed"]),
+        "quiet_count": sum(1 for a in out if a["quiet"]),
         "errors": errors[:20], "fetched_at": core._iso_now(),
     }

@@ -2,6 +2,28 @@
 
 All notable changes to Workboard for Hermes. Newest on top.
 
+## 0.3.0 (2026-12-04)
+
+- **Two-level idle alerts.** A quiet agent now turns **yellow** first
+  (`quiet 18m` chip, yellow card edge, yellow badge on the Board) and only
+  later **red** (`stuck? 47m`, red edge, red badge). Known long waits still
+  show as waiting, and only time past a wait's own duration counts.
+- **Per-step thresholds.** Each flow step can set `quiet_after` and
+  `stuck_after` (minutes; `null` or `0` = never, for steps that wait on people
+  such as In review). Steps without them use two new settings: **Yellow
+  "quiet" after** (default 15) and **Red "stuck?" after** (default 45).
+  `quiet_after` must be less than `stuck_after`; mistakes show in **⚙ Flows**.
+- The built-in Code flow ships per-step values: Coding 15/30, Self review
+  20/45, Waiting on CI 40/75, Fixing PR comments 15/30; Queued, In review and
+  Done never alarm.
+- The header's "M need a look" counts only red (stuck or failed) agents, with
+  "· K quiet" in muted text.
+- The agent drawer shows the step's thresholds ("quiet after 40m · stuck after
+  1h 15m") and the current state; **⚙ Flows** shows quiet/stuck per step, and
+  **Copy as JSON** keeps them.
+- Upgrading: the 0.2.0 setting "Flag an agent after (minutes idle)" still
+  works as the red threshold if you set it and not the new one.
+
 ## 0.2.0 (2026-12-04)
 
 - **Agents tab** (read-only): what Hermes's delegated agents are doing, as cards
