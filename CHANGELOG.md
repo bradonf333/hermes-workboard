@@ -2,6 +2,37 @@
 
 All notable changes to Workboard for Hermes. Newest on top.
 
+## 0.3.1 (2026-12-04)
+
+- **Interrupted runs.** When the Hermes app or gateway restarts mid-run, Hermes
+  leaves the agent's transcript marked "running" forever, so it used to show
+  red "stuck?" on its card. Workboard now spots those runs and shows them
+  **gray** as `interrupted` (gray edge, muted card, gray `🤖 interrupted ·
+  <step>` badge), in the step where they stopped. They never count as "need a
+  look", never get quiet/stuck alarms, and leave after the finished window.
+  How it decides: a "running" run is interrupted when its transcript went
+  quiet before the current gateway process started and it isn't one of that
+  process's live agents (Hermes's subagent registry), or when it has been
+  silent longer than the new **Treat silent "running" agents as interrupted
+  after (hours)** setting (`agent_dead_hours`, default 6; catches runs from
+  other processes, e.g. a reboot). Runs Hermes itself marks `interrupted` are
+  gray too instead of red.
+- **Newest run wins per card.** Agents are grouped by card key: the card, its
+  badge and the Agents tab show only the newest run that wasn't interrupted
+  (else the newest one). The agent's details list **Earlier runs** (start
+  time, state, last step), and the card says `+N earlier`.
+- **Resumed agents find their card.** An agent re-dispatched after a restart
+  often has no ticket key in its task ("Resume from resume-2185.md", "work in
+  wt-2185"). The new **Key hints** setting (`key_hints`, default
+  `\bresume-(\d+)` and `\bwt-(\d+)`) finds the number, and a bare number
+  takes the key prefix of other agents with that number (2185 + an ABC-2185
+  agent = ABC-2185). A resolved hint beats the first key in the task (resume
+  tasks often mention their base ticket first); a key the agent passes to
+  `agent_stage` always wins. A run known only by `#<PR>` joins the card of the
+  one agent that worked on that PR.
+- The header adds a muted "· K interrupted"; "N agents running" and "M need a
+  look" never include interrupted runs.
+
 ## 0.3.0 (2026-12-04)
 
 - **Two-level idle alerts.** A quiet agent now turns **yellow** first

@@ -19,7 +19,8 @@ it stands without opening Jira.
   on CI → ...). Read-only. [More below](#agents-tab).
 - **Agent badges on the Board.** A Jira card an agent is working on shows
   `🤖 Self review · 45m` (yellow when it's gone quiet, red when it looks
-  stuck, "agent finished" after).
+  stuck, gray `interrupted` when it died with a restart, "agent finished"
+  after). Only the card's newest run counts.
 - **Asana** tasks assigned to you, sorted by due date, under both views
   (optional, collapsible).
 - **Ticket drawer.** Click a card for the description, subtasks and comments,
@@ -65,6 +66,8 @@ update the page.
 | Keep finished agents for (hours) | 12 | Finished agents stay in Done this long |
 | Agents refresh (seconds) | 15 | Only while the Agents tab or the Board is on screen |
 | Card key pattern | `[A-Z][A-Z0-9]+-\d+` | Regex that finds the ticket key in an agent's task |
+| Key hints (resumed agents) | `\bresume-(\d+)`, `\bwt-(\d+)` | `key_hints`: regexes that find a card number in a task without a key ([below](#resumed-agents-and-earlier-runs)) |
+| Treat silent "running" agents as interrupted after (hours) | 6 | `agent_dead_hours`; 0 = off ([below](#interrupted-runs)) |
 
 Tokens are stored by Hermes as secrets (in `.env`), never shown to the page or
 the model.
@@ -107,8 +110,11 @@ finished in the last 12 hours:
   flow / running-time chips. Read-only: to
   steer or stop an agent, go back to the chat that started it. The page has
   no stop or steer controls on purpose.
-- The header says `N agents running · M need a look · K quiet`: only red
-  (stuck or failed) agents need a look; quiet ones are listed apart.
+- The header says `N agents running · M need a look · K quiet · J
+  interrupted`: only red (stuck or failed) agents need a look; quiet and
+  interrupted ones are listed apart.
+- **One card per ticket.** Agents are grouped by card key and only the newest
+  run shows ([below](#resumed-agents-and-earlier-runs)).
 - Only tool-call one-liners reach the page (Hermes already redacts
   credentials in them); assistant text, results and summaries don't.
 
@@ -209,6 +215,66 @@ From a terminal: `hermes config set plugins.entries.workboard.settings.flows
   idle)" (`agent_stale_minutes`) and not the new red setting, its value is
   used as the red threshold (and yellow is skipped when the quiet minutes
   aren't below it). Set the new settings to stop using it.
+
+### Interrupted runs
+
+Hermes marks an agent's transcript "running" when it starts and only updates
+it when the batch finishes normally. If the app or gateway restarts mid-run,
+the agent dies but its transcript stays "running" forever. Workboard shows
+such runs **gray**: an `interrupted` chip, a gray edge, a muted card in the
+step where it stopped, and a gray `🤖 interrupted · <step>` badge (hidden as
+soon as the card has a newer run). They never count as "need a look", never
+turn quiet or stuck, and leave after **Keep finished agents for**.
+
+A "running" run is interrupted when:
+
+1. its transcript went quiet **before the gateway process started** and it
+   isn't one of that process's live agents (read from Hermes's subagent
+   registry, matched by delegation id + task index or goal), or
+2. it has been silent longer than `agent_dead_hours` (default 6, 0 = off),
+   whichever process ran it, or
+3. Hermes itself recorded it as `interrupted`.
+
+Limits: rule 1 needs the panel backend to run inside the gateway
+(`plugins.isolation: in_process`, Hermes's default); with `isolation: host`
+only rules 2 and 3 apply. If the registry can't be read (a future Hermes
+renames it), rule 1 uses the start time alone. Agents run by *another*
+process (a CLI chat, a separate gateway) aren't in this gateway's registry:
+one that has been silent since before this gateway started (e.g. sleeping
+through a long wait) is shown as interrupted until it writes again.
+
+### Resumed agents and earlier runs
+
+When the parent chat re-dispatches an agent after a restart, the new task
+often has no ticket key: *"The desktop app is back. Resume from
+~/scratch/resume-2185.md"* or *"... ~/code/wt-2185 has 4 uncommitted
+files"*. The card key is found, in this order:
+
+1. the key the agent passed to `agent_stage` itself,
+2. **key hints** (`key_hints`): regexes whose group 1 is a card number (or a
+   whole key). A bare number takes the key prefix of other agents with that
+   number: `2185` + an `ABC-2185` agent = `ABC-2185` (no other agent, or two
+   different prefixes, = no key, and the next rule applies). Hints go before
+   the key pattern because resume tasks name their work path (`wt-2206`) but
+   often mention another ticket first (*"your base, ABC-2205"*),
+3. the card key pattern in its task (the first match),
+4. `#<PR>` in the task. If exactly one agent with a card key worked on that
+   PR (it shows in its tool calls or task), the run joins that card
+   (*"PR #620 is pushed, finish up"* joins the `ABC-2205` agent that opened
+   #620),
+5. else a short title (not a card key; such agents are never grouped).
+
+Agents with the same card key are grouped: the card, its badge and the
+Agents tab show the newest run that wasn't interrupted (else the newest), and
+its details list **Earlier runs** with start time, state and last step.
+"N agents running" still counts every run that is really running.
+
+Example `key_hints` (Settings or `hermes config set
+plugins.entries.workboard.settings.key_hints '<json>'`):
+
+```json
+["\\bresume-(\\d+)", "\\bwt-(\\d+)", "tickets/([a-z]+-\\d+)"]
+```
 
 **Split setup** (Desktop on one computer, gateway on another): the
 transcripts and the `agent_stage` store live on the gateway machine, which is

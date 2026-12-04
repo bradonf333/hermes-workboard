@@ -8,7 +8,8 @@
  *    (Jira history + notes the agent left), and a compact rest-of-board.
  *  - Agents: Hermes's delegated agents as cards in the steps of your flows. Read-only:
  *    nothing here stops or steers an agent. Idle agents turn yellow ("quiet") and then
- *    red ("stuck?") after per-step thresholds from the flow config.
+ *    red ("stuck?") after per-step thresholds from the flow config. Runs that died with a restart
+ *    are gray ("interrupted"), and each card key shows only its newest run (earlier ones in the drawer).
  * Asana tasks sit under Board and Focus. All data comes from the gateway via ctx.rest.
  */
 import { Button, Codicon, Input, PALETTE_AREA, ROUTES_AREA, SIDEBAR_NAV_AREA, host } from '@hermes/plugin-sdk'
@@ -17,7 +18,7 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'workboard'
 const PAGE = '/workboard'
-const VERSION = '0.3.0'
+const VERSION = '0.3.1'
 const CHANGELOG = 'https://github.com/bradonf333/hermes-workboard/blob/main/CHANGELOG.md'
 const POLL_MS = 2 * 60 * 1000
 const FRESH_MS = 24 * 60 * 60 * 1000 // notes/moves younger than this glow
@@ -81,10 +82,12 @@ const WARN = '#e0a63a'
 // Idle alarms: tinted fills keep text readable in dark and light themes; edges/dots use the solid colour.
 const QUIET = '#d4a017'
 const STUCK = '#e5534b'
-const TINT = { quiet: 'rgba(212, 160, 23, 0.16)', stuck: 'rgba(229, 83, 75, 0.16)', ok: 'rgba(63, 178, 127, 0.14)' }
+// Interrupted (the run died with a restart): gray and muted, never an alarm.
+const GRAY = '#8b8f98'
+const TINT = { quiet: 'rgba(212, 160, 23, 0.16)', stuck: 'rgba(229, 83, 75, 0.16)', ok: 'rgba(63, 178, 127, 0.14)', off: 'rgba(139, 143, 152, 0.14)' }
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
 const chipStyle = tone => {
-  const c = { ok: OK, warn: WARN, bad: STUCK, quiet: QUIET, acc: JIRA }[tone]
+  const c = { ok: OK, warn: WARN, bad: STUCK, quiet: QUIET, acc: JIRA, off: GRAY }[tone]
   return {
     display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 10.5, padding: '1px 7px', borderRadius: 10, whiteSpace: 'nowrap',
     background: c ? `color-mix(in srgb, ${c} 17%, transparent)` : 'var(--ui-bg-secondary)', color: c ? `color-mix(in srgb, ${c} 75%, var(--ui-text-primary))` : 'var(--ui-text-tertiary)'
@@ -116,7 +119,7 @@ function Tabs({ value, onChange, agents }) {
 
 // ------------------------------------------------------------------ idle state
 
-/** 'active' | 'waiting' | 'quiet' | 'stuck' | 'finished'. A 0.2.0 gateway sends only stale/waiting. */
+/** 'active' | 'waiting' | 'quiet' | 'stuck' | 'finished' | 'interrupted'. A 0.2.0 gateway sends only stale/waiting. */
 const agentState = a => a.state || (a.finished ? 'finished' : a.stale ? 'stuck' : a.waiting ? 'waiting' : 'active')
 const dotColor = st => (st === 'stuck' ? STUCK : st === 'quiet' ? QUIET : OK)
 /** "quiet after 40m · stuck after 75m" for a step (null = never). */
@@ -130,19 +133,21 @@ const stepThresholds = (q, s) => (q == null && s == null ? 'no alarm' : `${q != 
 
 function AgentBadge({ a, onOpenAgent }) {
   const st = agentState(a)
-  const tone = st === 'stuck' || a.failed ? 'bad' : st === 'quiet' ? 'quiet' : a.finished ? 'ok' : null
-  const label = a.finished
+  const tone = st === 'interrupted' ? 'off' : st === 'stuck' || a.failed ? 'bad' : st === 'quiet' ? 'quiet' : a.finished ? 'ok' : null
+  const label = st === 'interrupted'
+    ? `interrupted · ${a.stage_label}`
+    : a.finished
     ? (a.failed ? `agent ${a.status}` : `agent finished${a.pr ? ` · PR ${a.pr}` : ''}`)
     : `${a.stage_label} · ${mins(a.stage_min)}${st === 'stuck' ? ` · stuck? ${mins(a.idle_min)}` : st === 'quiet' ? ` · quiet ${mins(a.idle_min)}` : st === 'waiting' ? ' · waiting' : ''}`
   return jsxs('div', {
     'data-agent-badge': a.key,
     'data-tone': tone || 'run',
-    title: 'Agent working on this ticket (read-only)',
+    title: st === 'interrupted' ? 'The agent stopped when Hermes restarted (read-only)' : 'Agent working on this ticket (read-only)',
     onClick: e => { e.stopPropagation(); onOpenAgent(a.id) },
     style: {
       display: 'flex', alignItems: 'center', gap: 6, marginTop: 7, padding: '3px 8px', borderRadius: 6, fontSize: 11, cursor: 'pointer',
-      background: tone === 'bad' ? TINT.stuck : tone === 'quiet' ? TINT.quiet : tone === 'ok' ? TINT.ok : 'var(--ui-bg-secondary)',
-      color: 'var(--ui-text-secondary)'
+      background: tone === 'bad' ? TINT.stuck : tone === 'quiet' ? TINT.quiet : tone === 'ok' ? TINT.ok : tone === 'off' ? TINT.off : 'var(--ui-bg-secondary)',
+      color: tone === 'off' ? 'var(--ui-text-tertiary)' : 'var(--ui-text-secondary)'
     },
     children: [!a.finished && jsx(Dot, { color: dotColor(st) }), `🤖 ${label}`]
   })
@@ -340,31 +345,34 @@ function useAgents(active) {
   return { data, error, reload: load }
 }
 
-/** Board badge source: per card key, the running agent (newest) or else the most recently finished one. */
+/** Board badge source: per card key, the newest run that wasn't interrupted, else the newest one.
+ * (A 0.3.1 gateway already sends one run per key; this also keeps older gateways sane.) */
 const agentsByKey = agents => {
   const m = new Map()
   for (const a of agents || []) {
     const cur = m.get(a.key)
-    if (!cur || (cur.finished && !a.finished) || (cur.finished === a.finished && a.started > cur.started)) m.set(a.key, a)
+    if (!cur || (cur.interrupted && !a.interrupted) || (!!cur.interrupted === !!a.interrupted && a.started > cur.started)) m.set(a.key, a)
   }
   return m
 }
 
 function AgentCard({ a, onOpen }) {
   const st = agentState(a)
-  const edge = st === 'stuck' || a.failed ? STUCK : st === 'quiet' ? QUIET : a.finished ? OK : JIRA
+  const off = st === 'interrupted'
+  const edge = off ? GRAY : st === 'stuck' || a.failed ? STUCK : st === 'quiet' ? QUIET : a.finished ? OK : JIRA
   return jsxs('div', {
     'data-agent': a.id,
     'data-state': st,
     onClick: () => onOpen(a.id),
     title: a.goal,
-    style: { background: 'var(--ui-bg-elevated)', border: S.border, borderLeft: `3px solid ${edge}`, borderRadius: 8, padding: '8px 10px', cursor: 'pointer', fontSize: 12.5 },
+    style: { background: 'var(--ui-bg-elevated)', border: S.border, borderLeft: `3px solid ${edge}`, borderRadius: 8, padding: '8px 10px', cursor: 'pointer', fontSize: 12.5, opacity: off ? 0.62 : 1 },
     children: [
       jsxs('div', {
         style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 },
         children: [
           !a.finished && jsx('span', { 'data-dot': st, children: jsx(Dot, { color: dotColor(st) }) }),
-          jsx('span', { style: { color: JIRA, fontWeight: 600 }, children: a.key }),
+          jsx('span', { style: { color: off ? GRAY : JIRA, fontWeight: 600 }, children: a.key }),
+          a.earlier_runs?.length > 0 && jsx('span', { 'data-earlier-count': a.earlier_runs.length, style: { ...S.faint, fontSize: 10.5 }, title: 'Earlier runs on this card (in the details)', children: `+${a.earlier_runs.length} earlier` }),
           jsx('span', { style: { flex: 1 } }),
           jsx('span', { style: S.faint, title: a.finished ? 'total running time' : 'time in this step', children: mins(a.finished ? a.running_min : a.stage_min) })
         ]
@@ -379,7 +387,8 @@ function AgentCard({ a, onOpen }) {
           st === 'waiting' && !a.ci && jsx(Chip, { children: 'waiting' }),
           st === 'quiet' && jsx(Chip, { tone: 'quiet', 'data-quiet': true, children: `quiet ${mins(a.idle_min)}` }),
           st === 'stuck' && jsx(Chip, { tone: 'bad', 'data-stale': true, children: `stuck? ${mins(a.idle_min)}` }),
-          a.finished && !a.failed && jsx(Chip, { tone: 'ok', children: '✓ done' }),
+          off && jsx(Chip, { tone: 'off', 'data-interrupted': true, title: 'Hermes restarted (or its process ended) while this agent ran; it is not running any more', children: `interrupted · ${ago(a.last_activity)}` }),
+          a.finished && !a.failed && !off && jsx(Chip, { tone: 'ok', children: '✓ done' }),
           a.failed && jsx(Chip, { tone: 'bad', children: a.status })
         ]
       })
@@ -461,7 +470,8 @@ function AgentDrawer({ a, onClose }) {
     stuck: { tone: 'bad', text: `stuck? no activity ${mins(a.idle_min)}` },
     quiet: { tone: 'quiet', text: `quiet · no activity ${mins(a.idle_min)}` },
     waiting: { text: 'in a long wait' },
-    active: { tone: 'ok', text: 'active' }
+    active: { tone: 'ok', text: 'active' },
+    interrupted: { tone: 'off', text: `interrupted · last activity ${ago(a.last_activity)}` }
   }[st]
   return jsxs('div', {
     'data-agent-drawer': a.id,
@@ -484,6 +494,7 @@ function AgentDrawer({ a, onClose }) {
         jsx(Chip, { title: 'How the step was decided', children: a.stage_source === 'reported' ? 'step reported by the agent' : a.stage_source === 'hint' ? 'step guessed from tool calls' : 'no step reported' })
       ] }),
       !a.finished && 'stuck_after' in a && jsx('div', { 'data-thresholds': true, style: { ...S.muted, fontSize: 11.5, marginTop: 8 }, children: `${a.stage_label}: ${thresholdText(a.quiet_after, a.stuck_after)}` }),
+      st === 'interrupted' && jsx('div', { 'data-interrupted-note': true, style: { ...S.muted, fontSize: 11.5, marginTop: 8 }, children: `Not running any more: Hermes restarted (or the process running it ended) while it was in ${a.stage_label}. Hermes still lists it as running; the parent chat may have started a new run.` }),
       a.note && jsx('div', { style: { color: GLOW, marginTop: 10 }, children: `● ${a.note}` }),
       jsx('div', {
         'data-timeline': true,
@@ -505,6 +516,22 @@ function AgentDrawer({ a, onClose }) {
         style: { display: 'flex', gap: 8, fontFamily: MONO, fontSize: 11, padding: '3px 0', borderBottom: S.border, color: 'var(--ui-text-secondary)' },
         children: [jsx('span', { style: { ...S.faint, flexShrink: 0 }, children: (x.at || '').slice(11, 16) }), jsx('span', { style: { whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }, title: x.text, children: x.text })]
       }, i)),
+      a.earlier_runs?.length > 0 && jsxs('div', { 'data-earlier-runs': true, children: [
+        jsx('div', { style: { ...S.section, margin: '16px 0 6px' }, children: 'Earlier runs' }),
+        ...a.earlier_runs.map(r => {
+          const rs = r.state === 'interrupted' ? { tone: 'off', text: 'interrupted' } : r.state === 'finished' ? (r.status === 'completed' ? { tone: 'ok', text: 'done' } : { tone: 'bad', text: r.status }) : r.state === 'stuck' ? { tone: 'bad', text: 'stuck?' } : r.state === 'quiet' ? { tone: 'quiet', text: 'quiet' } : { text: 'running' }
+          return jsxs('div', {
+            'data-earlier-run': r.id, 'data-state': r.state,
+            style: { display: 'flex', gap: 8, alignItems: 'center', fontSize: 11.5, padding: '4px 0', borderBottom: S.border, color: 'var(--ui-text-secondary)' },
+            children: [
+              jsx('span', { style: { ...S.faint, flexShrink: 0, fontFamily: MONO, fontSize: 11 }, title: r.started, children: `${(r.started || '').slice(5, 10)} ${(r.started || '').slice(11, 16)}` }),
+              jsx(Chip, { tone: rs.tone, children: rs.text }),
+              jsx('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: `last step: ${r.stage_label}` }),
+              jsx('span', { style: S.faint, children: mins(r.running_min || 0) })
+            ]
+          }, r.id)
+        })
+      ] }),
       jsx('div', { 'data-readonly-note': true, style: { ...S.muted, fontSize: 11, marginTop: 12 }, children: 'Read-only. To steer or stop this agent, go back to the chat that started it.' })
     ]
   })
@@ -571,7 +598,7 @@ function WhatsNew({ onDismiss }) {
     style: { display: 'flex', alignItems: 'center', gap: 10, margin: '10px 16px 0', padding: '8px 12px', borderRadius: 8, fontSize: 12.5, background: `color-mix(in srgb, ${JIRA} 14%, transparent)`, color: 'var(--ui-text-secondary)' },
     children: [
       jsx(Codicon, { name: 'sparkle', size: 14 }),
-      jsxs('span', { style: { flex: 1 }, children: [jsx('b', { children: `Workboard ${VERSION}: ` }), 'idle agents now turn yellow ("quiet") before red ("stuck?"), and each flow step can set its own quiet_after / stuck_after minutes (or none, for steps that wait on people). See ⚙ Flows.'] }),
+      jsxs('span', { style: { flex: 1 }, children: [jsx('b', { children: `Workboard ${VERSION}: ` }), 'agents that stopped when Hermes restarted now show gray as "interrupted" instead of "stuck?", each card shows only its newest run (earlier runs are in its details), and resumed agents find their card from paths like resume-123.md.'] }),
       jsx(Button, { size: 'sm', variant: 'ghost', onClick: () => openUrl(CHANGELOG), children: 'Changelog' }),
       jsx(Button, { size: 'sm', variant: 'ghost', onClick: onDismiss, children: 'Dismiss' })
     ]
@@ -727,6 +754,7 @@ function Workboard() {
   // Only red (stuck) or failed agents "need a look"; yellow ones are a muted extra.
   const agentsHeader = ag.data && agentsOn && `${ag.data.running} agent${ag.data.running === 1 ? '' : 's'} running${ag.data.need_look ? ` · ${ag.data.need_look} need${ag.data.need_look === 1 ? 's' : ''} a look` : ''}`
   const quietCount = (agentsOn && ag.data?.quiet_count) || 0
+  const interruptedCount = (agentsOn && ag.data?.interrupted_count) || 0
   const setup = !status.jira && shownView !== 'agents'
 
   return jsxs('div', {
@@ -739,6 +767,7 @@ function Workboard() {
           data && shownView !== 'agents' && jsx('span', { style: { ...S.muted, fontSize: 12 }, children: `${data.board.name} · ${data.cards.length} tickets · updated ${ago(data.fetched_at)}` }),
           agentsHeader && jsx('span', { 'data-agents-summary': true, style: { ...S.muted, fontSize: 12 }, children: agentsHeader }),
           agentsHeader && quietCount > 0 && jsx('span', { 'data-quiet-count': quietCount, style: { ...S.faint, fontSize: 12, marginLeft: -8 }, children: `· ${quietCount} quiet` }),
+          agentsHeader && interruptedCount > 0 && jsx('span', { 'data-interrupted-count': interruptedCount, style: { ...S.faint, fontSize: 12, marginLeft: -8 }, title: 'Runs that stopped when Hermes restarted', children: `· ${interruptedCount} interrupted` }),
           jsx('span', { style: { flex: 1 } }),
           (status.jira || agentsOn) && jsx(Tabs, { value: shownView, onChange: changeView, agents: agentsOn }),
           shownView !== 'agents' && status.jira && jsx('div', { style: { width: 220 }, children: jsx(Input, { placeholder: 'Search tickets…', value: filter, onChange: e => setFilter(e.target.value) }) }),

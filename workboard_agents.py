@@ -9,12 +9,17 @@ child (``<hermes_home>/cache/delegation/live/<delegation_id>/manifest.json`` +
 2. the newest step whose regex ``hints`` match one of its recent tool calls, else
 3. the flow's ``start`` step (default: its first) while running, its last step once finished.
 
+A run Hermes still lists as ``running`` but that can't be alive any more (the app or gateway restarted
+mid-run, see ``is_interrupted``) is shown gray as *interrupted*, never as stuck. Runs are grouped by
+card key and the newest one wins; the others are listed as its ``earlier_runs``.
+
 Only tool-call one-liners (already credential-redacted by Hermes) leave this
 module; assistant text, thinking, results and summaries never do. Stdlib only.
 Nothing here can stop or steer an agent.
 """
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import json
 import os
@@ -34,6 +39,10 @@ DEFAULT_QUIET_MIN = 15  # idle this long: yellow "quiet"
 DEFAULT_STUCK_MIN = 45  # idle this long: red "stuck?"
 MAX_THRESHOLD_MIN = 7 * 24 * 60
 DEFAULT_FINISHED_H = 12
+DEFAULT_DEAD_H = 6  # "running" with no transcript activity this long = interrupted, whatever process ran it
+DEFAULT_KEY_HINTS = [r"\bresume-(\d+)", r"\bwt-(\d+)"]  # card numbers in paths of resumed runs' goals
+MAX_EARLIER_RUNS = 10
+_IMPORT_TIME = time.time()
 DEFAULT_POLL_S = 15
 STAGE_TTL_DAYS = 7  # same retention as Hermes's live transcripts
 TAIL_BYTES = 96 * 1024
@@ -166,6 +175,40 @@ def finished_hours() -> int:
 
 def poll_seconds() -> int:
     return _int("agent_poll_seconds", DEFAULT_POLL_S, 5, 600)
+
+
+def dead_hours() -> int:
+    """0 = off: a silent 'running' run is then only judged by the process-start rule."""
+    return _int("agent_dead_hours", DEFAULT_DEAD_H, 0, 30 * 24)
+
+
+def key_hints(errors: list | None = None) -> list[re.Pattern]:
+    """``key_hints`` setting: regexes whose group 1 is a card number (or a whole key) in a goal's paths."""
+    raw = core._setting("key_hints", None)
+    if raw is None:
+        raw = DEFAULT_KEY_HINTS
+    if isinstance(raw, str):
+        txt = raw.strip()
+        try:
+            raw = json.loads(txt) if txt.startswith("[") else [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        except ValueError:
+            raw = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    if not isinstance(raw, list):
+        raw = [raw]
+    out = []
+    for h in raw:
+        try:
+            rx = re.compile(str(h))
+        except re.error as e:
+            if errors is not None:
+                errors.append(f"Setting 'key hints': bad regex {h!r} ({e})")
+            continue
+        if rx.groups < 1:
+            if errors is not None:
+                errors.append(f"Setting 'key hints': {h!r} needs a (group) around the card number")
+            continue
+        out.append(rx)
+    return out
 
 
 def key_regex() -> re.Pattern:
@@ -361,6 +404,127 @@ def parse_log(path: Path) -> dict:
             "last_role": stamped[-1][1] if stamped else None}
 
 
+# ---------------------------------------------------------------- liveness
+
+def _in_process() -> bool:
+    """The registry and process-start checks only mean something when this code runs inside the
+    process that runs the agents (``plugins.isolation: in_process``, Hermes's default)."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        iso = ((load_config_readonly() or {}).get("plugins") or {}).get("isolation") or "in_process"
+    except Exception:
+        iso = "in_process"
+    return str(iso) == "in_process"
+
+
+def process_start_time() -> float:
+    """When this process started (epoch seconds): /proc/self/stat on Linux, else when this module
+    was imported (Desktop loads plugin backends at startup)."""
+    try:
+        stat = Path("/proc/self/stat").read_text()
+        ticks = int(stat.rsplit(")", 1)[1].split()[19])  # field 22: starttime, clock ticks after boot
+        btime = next(int(ln.split()[1]) for ln in Path("/proc/stat").read_text().splitlines() if ln.startswith("btime "))
+        t = btime + ticks / os.sysconf("SC_CLK_TCK")
+        return t if 0 < t <= time.time() + 60 else _IMPORT_TIME
+    except Exception:
+        return _IMPORT_TIME
+
+
+def _norm_goal(g) -> str:
+    return re.sub(r"\s+", " ", str(g or "")).strip()[:120]
+
+
+def live_subagents() -> list[tuple[str, int | None, str]] | None:
+    """``(delegation_id, task index or None, goal prefix)`` of every child running in THIS process,
+    read from Hermes's live subagent registry; None when the registry can't be read (never raises)."""
+    try:
+        from agent.subagents import registry as reg
+
+        active = reg._active_subagents
+        lock = getattr(reg, "_active_subagents_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            recs = list(active.items())
+    except Exception:
+        return None
+    out = []
+    for sid, r in recs:
+        try:
+            m = re.match(r"sa-(\d+)-", str(sid))  # Hermes's default id: sa-<task index>-<hex>
+            out.append((str(r.get("delegation_id") or ""), int(m[1]) if m else None, _norm_goal(r.get("goal"))))
+        except Exception:
+            continue
+    return out
+
+
+def is_live(deleg: str, idx: int, goal: str, live: list, single: bool) -> bool:
+    """Is manifest task ``deleg:idx`` one of the live children? Matched by delegation id plus task
+    index or goal (only one task in the batch: the delegation alone), or by goal when the registry
+    record has no delegation id. Errs toward 'live'."""
+    g = _norm_goal(goal)
+    for d, i, lg in live:
+        if d == deleg and (single or i == idx or (g and lg == g)):
+            return True
+        if not d and g and lg == g:
+            return True
+    return False
+
+
+def is_interrupted(idle_s: float, last_ts: float, live_hit: bool | None, ctx: dict) -> bool:
+    """A 'running' run that can't be alive:
+    - silent longer than ``agent_dead_hours`` (any process; covers orphans from reboots), or
+    - its last transcript write is older than this process's start AND it isn't a live child here
+      (``live_hit`` None = registry unreadable: the start time alone decides).
+    Out of process (plugin host isolation) only the first rule applies."""
+    if ctx["dead_h"] and idle_s > ctx["dead_h"] * 3600:
+        return True
+    start = ctx.get("proc_start")
+    if start is None:
+        return False
+    return not live_hit and last_ts < start
+
+
+# ---------------------------------------------------------------- keys + titles
+
+KEYISH = re.compile(r"^([A-Za-z][A-Za-z0-9_]*)-(\d+)$")
+
+
+def hinted_key(goal: str, hints: list[re.Pattern], known: dict, rx: re.Pattern) -> str | None:
+    """Card key from a ``key_hints`` match (e.g. ``resume-2185``). A bare number takes the key prefix
+    of other runs with that number (2185 + an ABC-2185 run = ABC-2185); ambiguous or unknown = None."""
+    for h in hints:
+        for m in h.finditer(goal or ""):
+            val = (m.group(1) or "").strip()
+            if not val:
+                continue
+            if val.isdigit():
+                cands = known.get(str(int(val))) or set()
+                if len(cands) == 1:
+                    return next(iter(cands))
+                continue
+            for v in (val, val.upper()):
+                if rx.fullmatch(v):
+                    return v
+    return None
+
+
+def resolve_key(goal: str, rx: re.Pattern, hints: list[re.Pattern], known: dict, reported: str | None = None) -> tuple[str, str]:
+    """(key, source): the agent's own agent_stage key > a key_hints match that resolves to a key (with
+    prefix inference) > key regex in the goal > '#<PR>' > a short goal (source 'none' = not a card key,
+    never grouped). Hints go before the goal's first key because resume goals name their work path
+    (``wt-2206``) but often mention another ticket first ("your base, ABC-2205")."""
+    if reported:
+        return reported, "reported"
+    k = hinted_key(goal, hints, known, rx)
+    if k:
+        return k, "hint"
+    m = rx.search(goal or "")
+    if m:
+        return m.group(0), "regex"
+    k = extract_key(goal, rx)
+    return k, ("pr" if re.fullmatch(r"#\d+", k) else "none")
+
+
 def extract_key(goal: str, rx: re.Pattern | None = None) -> str:
     """Card key: first key-regex match in the goal, else '#<PR>', else a short goal."""
     rx = rx or re.compile(DEFAULT_KEY_REGEX)
@@ -489,6 +653,7 @@ def report_stage(stage: str, key: str = "", note: str = "", task_id: str | None 
     if not STAGE_RE.match(stage):
         raise core.WorkboardError("stage must be a step id like 'coding' or 'self_review'", 400)
     key = (key or "").strip()[:64]
+    explicit = bool(key)
     note = re.sub(r"\s+", " ", note or "").strip()[:200]
     task = resolve_task(task_id)
     if task and not key:
@@ -501,7 +666,7 @@ def report_stage(stage: str, key: str = "", note: str = "", task_id: str | None 
         tid = f"{task['delegation_id']}:{task['index']}" if task else None
         if tid:
             prev = d["by_task"].get(tid) or {}
-            rec_t = dict(rec, since=prev.get("since") if prev.get("stage") == stage else rec["ts"])
+            rec_t = dict(rec, explicit=explicit, since=prev.get("since") if prev.get("stage") == stage else rec["ts"])
             d["by_task"][tid] = rec_t
         if key:
             prev = d["by_key"].get(key) or {}
@@ -522,6 +687,14 @@ def _fmt_min(m: float) -> int:
     return max(0, int(m // 60))
 
 
+def _reported_key(rep: dict | None, rx: re.Pattern) -> str | None:
+    """The card key an agent passed to agent_stage itself (0.3.0 reports: only when it looks like a key)."""
+    k = str((rep or {}).get("key") or "")
+    if k and ((rep or {}).get("explicit") or rx.fullmatch(k) or re.fullmatch(r"#\d+", k)):
+        return k
+    return None
+
+
 def _agent(deleg: str, manifest: dict, task: dict, ctx: dict) -> dict | None:
     idx = task.get("index")
     if not isinstance(idx, int):
@@ -536,24 +709,33 @@ def _agent(deleg: str, manifest: dict, task: dict, ctx: dict) -> dict | None:
     status = str(task.get("status") or "running")
     if status == "running" and info["final"]:
         status = info["final"]
-    finished = status != "running"
     idle_s = max(0.0, (now - last).total_seconds())
+    interrupted = status == "interrupted"  # Hermes itself recorded the stop
+    if status == "running":
+        live = ctx.get("live")
+        hit = None if live is None else is_live(deleg, idx, goal, live, len(manifest.get("tasks") or []) == 1)
+        if is_interrupted(idle_s, last.timestamp(), hit, ctx):
+            interrupted, status = True, "interrupted"
+    finished = status != "running"
     if finished:
-        done_at = _local(manifest.get("completed")) or last
+        done_at = last if interrupted else (_local(manifest.get("completed")) or last)
         if (now - done_at).total_seconds() > ctx["finished_h"] * 3600:
             return None
     else:
         done_at = None
         if idle_s > max(ctx["finished_h"], 1) * 3600:
             return None  # "running" with no sign of life for longer than the window: a lost run (e.g. restart)
-    key = extract_key(goal, ctx["key_rx"])
+    tid = f"{deleg}:{idx}"
+    rep_t = ctx["stages"]["by_task"].get(tid)
+    key, key_source = resolve_key(goal, ctx["key_rx"], ctx["hints"], ctx["known"], _reported_key(rep_t, ctx["key_rx"]))
+    if key_source == "pr" and tid in ctx.get("pr_link", {}):
+        key, key_source = ctx["pr_link"][tid], "pr-link"
     flow = match_flow(key, ctx["flows"])
     ids = [s["id"] for s in flow["stages"]]
     tools = [e for e in info["events"] if e["role"] == "tool"]
     last_tool = tools[-1]["text"] if tools else None
     in_progress = info["last_role"] == "tool"
-    tid = f"{deleg}:{idx}"
-    rep = ctx["stages"]["by_task"].get(tid)
+    rep = rep_t
     if not rep and key:
         k = ctx["stages"]["by_key"].get(key)
         if k and k.get("ts", 0) >= started.timestamp() - 60:
@@ -566,7 +748,10 @@ def _agent(deleg: str, manifest: dict, task: dict, ctx: dict) -> dict | None:
         h, hs = hint_stage(info["events"], flow)
         if h:
             stage, since, source = h, hs, "hint"
-    if finished:
+    if interrupted:
+        if not stage:  # keep the step it died in, so you can see where it stopped
+            stage, since = flow["start"], started
+    elif finished:
         if status == "completed" or not stage:
             if stage != ids[-1]:
                 since = done_at
@@ -577,11 +762,15 @@ def _agent(deleg: str, manifest: dict, task: dict, ctx: dict) -> dict | None:
     end = done_at or now
     cur = ids.index(stage)
     step = flow["stages"][cur]
-    state = "finished" if finished else classify(idle_s, step["quiet_after"], step["stuck_after"], last_tool, in_progress)
+    if interrupted:
+        state = "interrupted"  # gray: never quiet/stuck, never "needs a look"
+    else:
+        state = "finished" if finished else classify(idle_s, step["quiet_after"], step["stuck_after"], last_tool, in_progress)
     pr = info["pr"] or (re.search(r"PR\s*#(\d+)", goal) or [None, None])[1]
     return {
-        "id": tid, "delegation_id": deleg, "index": idx, "key": key, "title": short_title(goal, key), "goal": goal[:500],
-        "status": status, "finished": finished, "flow": flow["id"], "flow_label": flow["label"],
+        "id": tid, "delegation_id": deleg, "index": idx, "key": key, "key_source": key_source,
+        "keyed": key_source != "none", "title": short_title(goal, key), "goal": goal[:500],
+        "status": status, "finished": finished, "interrupted": interrupted, "flow": flow["id"], "flow_label": flow["label"],
         "stage": stage, "stage_label": flow["stages"][cur]["label"], "stage_source": source,
         "note": ((rep or {}).get("note") or "") if source == "reported" else "",
         "started": started.isoformat(timespec="seconds"), "last_activity": last.isoformat(timespec="seconds"),
@@ -594,18 +783,57 @@ def _agent(deleg: str, manifest: dict, task: dict, ctx: dict) -> dict | None:
         "actions": [{"at": e["at"].isoformat(timespec="seconds"), "text": e["text"][:240]} for e in reversed(tools[-RECENT_ACTIONS:])],
         "timeline": [{"id": s["id"], "label": s["label"], "state": "done" if i < cur else "current" if i == cur else "todo"}
                      for i, s in enumerate(flow["stages"])],
-        "failed": finished and status not in ("completed",),
+        "failed": finished and not interrupted and status not in ("completed",),
+        "earlier_runs": [],
     }
 
 
+def known_keys(entries: list, stages: dict, rx: re.Pattern) -> dict[str, set]:
+    """Card number -> the keys seen with it (key regex in goals + keys agents reported), for prefix inference."""
+    out: dict[str, set] = {}
+    for deleg, _manifest, task in entries:
+        found = [m.group(0) for m in rx.finditer(str(task.get("goal") or ""))]
+        k = _reported_key(stages["by_task"].get(f"{deleg}:{task.get('index')}"), rx)
+        found += [k] if k else []
+        for key in found:
+            m = KEYISH.match(key)
+            if m:
+                out.setdefault(str(int(m[2])), set()).add(key)
+    return out
+
+
+def group_runs(runs: list[dict]) -> list[dict]:
+    """One entry per card key: the newest (by start) run that isn't interrupted, else the newest
+    overall; the rest become its ``earlier_runs`` (newest first). Runs without a card key stay apart."""
+    groups: dict[str, list[dict]] = {}
+    out = []
+    for a in runs:
+        if a["keyed"]:
+            groups.setdefault(a["key"], []).append(a)
+        else:
+            out.append(a)
+    for runs_k in groups.values():
+        runs_k.sort(key=lambda a: a["started"], reverse=True)
+        main = next((a for a in runs_k if not a["interrupted"]), runs_k[0])
+        main["earlier_runs"] = [{"id": a["id"], "started": a["started"], "state": a["state"], "status": a["status"],
+                                 "stage": a["stage"], "stage_label": a["stage_label"], "finished_at": a["finished_at"],
+                                 "last_activity": a["last_activity"], "running_min": a["running_min"]}
+                                for a in runs_k if a is not main][:MAX_EARLIER_RUNS]
+        out.append(main)
+    return out
+
+
 def agents(now: datetime | None = None) -> dict:
-    """Every running agent + agents finished within the window, grouped by flow. Never raises for bad files."""
+    """Every running agent + agents finished within the window, one per card key, grouped by flow.
+    Never raises for bad files."""
     fl, flow_errors = flows()
     root = live_root()
     g_quiet, g_stuck = global_thresholds()
+    in_proc = _in_process()
     ctx = {"root": root, "now": now or datetime.now(), "flows": fl, "key_rx": key_regex(), "stages": load_stages(),
-           "finished_h": finished_hours()}
-    out, errors = [], []
+           "finished_h": finished_hours(), "dead_h": dead_hours(), "hints": key_hints(flow_errors),
+           "live": live_subagents() if in_proc else None, "proc_start": process_start_time() if in_proc else None}
+    entries, errors = [], []
     try:
         dirs = [d for d in root.iterdir() if d.is_dir()] if root.is_dir() else []
     except OSError as e:
@@ -621,29 +849,45 @@ def agents(now: datetime | None = None) -> dict:
             manifest = json.loads(mp.read_text(encoding="utf-8-sig"))
             if not isinstance(manifest, dict) or not isinstance(manifest.get("tasks"), list):
                 raise ValueError("manifest has no task list")
-            for task in manifest["tasks"]:
-                if not isinstance(task, dict):
-                    continue
-                try:
-                    a = _agent(d.name, manifest, task, ctx)
-                except Exception as e:  # one bad task never hides the others
-                    errors.append({"delegation_id": d.name, "error": f"task {task.get('index')}: {type(e).__name__}: {e}"})
-                    continue
-                if a:
-                    out.append(a)
+            entries += [(d.name, manifest, t) for t in manifest["tasks"] if isinstance(t, dict)]
         except Exception as e:
             errors.append({"delegation_id": d.name, "error": f"{type(e).__name__}: {e}"})
+    ctx["known"] = known_keys(entries, ctx["stages"], ctx["key_rx"])
+    runs, again = [], {}
+    for deleg, manifest, task in entries:
+        try:
+            a = _agent(deleg, manifest, task, ctx)
+        except Exception as e:  # one bad task never hides the others
+            errors.append({"delegation_id": deleg, "error": f"task {task.get('index')}: {type(e).__name__}: {e}"})
+            continue
+        if a:
+            runs.append(a)
+            again[a["id"]] = (deleg, manifest, task)
+    # A run known only by '#<PR>' joins the card of the one keyed run that worked on that PR.
+    by_pr: dict[str, set] = {}
+    for a in runs:
+        if a["pr"] and a["key_source"] in ("reported", "hint", "regex"):
+            by_pr.setdefault(a["pr"], set()).add(a["key"])
+    ctx["pr_link"] = {a["id"]: next(iter(by_pr[a["key"]])) for a in runs
+                      if a["key_source"] == "pr" and len(by_pr.get(a["key"]) or ()) == 1}
+    for i, a in enumerate(runs):
+        if a["id"] in ctx["pr_link"]:
+            runs[i] = _agent(*again[a["id"]], ctx) or a
+    out = group_runs(runs)
     out.sort(key=lambda a: (a["finished"], a["started"]))
-    running = [a for a in out if not a["finished"]]
     return {
         "enabled": agents_enabled(), "badges": badges_enabled(), "poll_seconds": poll_seconds(),
         "quiet_minutes": g_quiet, "stuck_minutes": g_stuck,
         "stale_minutes": g_stuck or 0,  # 0.2.0 panels read this
-        "finished_hours": ctx["finished_h"],
+        "finished_hours": ctx["finished_h"], "dead_hours": ctx["dead_h"],
+        "liveness": "registry" if ctx["live"] is not None else "start-time" if in_proc else "dead-hours",
         "flows": [public_flow(f) for f in fl], "flow_errors": flow_errors,
-        "agents": out, "running": len(running),
-        # Only red (stuck) and failed agents need a look; quiet (yellow) ones are counted apart.
+        "agents": out,
+        # Every run that is really running (an older run hidden behind a newer one still counts); interrupted never.
+        "running": sum(1 for a in runs if not a["finished"]),
+        # Only red (stuck) and failed agents need a look; quiet (yellow) ones are counted apart, interrupted never.
         "need_look": sum(1 for a in out if a["stale"] or a["failed"]),
         "quiet_count": sum(1 for a in out if a["quiet"]),
+        "interrupted_count": sum(1 for a in out if a["interrupted"]),
         "errors": errors[:20], "fetched_at": core._iso_now(),
     }

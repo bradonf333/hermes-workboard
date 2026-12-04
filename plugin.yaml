@@ -1,6 +1,6 @@
 name: workboard
 label: Workboard
-version: 0.3.0
+version: 0.3.1
 author: Bradon Fredrickson
 homepage: https://github.com/bradonf333/hermes-workboard
 license: MIT
@@ -88,7 +88,22 @@ config_schema:
     type: str
     default: '[A-Z][A-Z0-9]+-\d+'
     label: Card key pattern
-    description: Regex that finds a ticket key in an agent's task. No match = "#<PR number>" or a short title.
+    description: Regex that finds a ticket key in an agent's task. No match = a key hint, "#<PR number>" or a short title.
+  key_hints:
+    type: list
+    default: ['\bresume-(\d+)', '\bwt-(\d+)']
+    label: Key hints (resumed agents)
+    description: >
+      Regexes that find a card number in an agent's task when it has no key, e.g. a resumed agent told to read
+      resume-2185.md or work in wt-2185. Group 1 = the number (or a whole key). A bare number takes the key prefix
+      of other agents with that number (2185 + an ABC-2185 agent = ABC-2185). Empty list = off.
+  agent_dead_hours:
+    type: int
+    default: 6
+    label: Treat silent "running" agents as interrupted after (hours)
+    description: >
+      Hermes leaves an agent "running" when the app or gateway restarts mid-run. Workboard already grays out runs
+      that stopped before the gateway started; this also catches ones from other processes (a reboot, a closed CLI). 0 = off.
 provides_tools:
   - workboard_board
   - workboard_note
