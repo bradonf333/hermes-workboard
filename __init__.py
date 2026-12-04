@@ -1,15 +1,17 @@
 """Workboard: your Jira board (+ Asana) as a Hermes Desktop page, plus agent tools.
 
-The tools let the agent read the board and leave a short note on a ticket after
-it works on it ("built, PR #212 open"), which shows on the card and in the
-Focus view's activity feed.
+The tools let the agent read the board, leave a short note on a ticket after
+it works on it ("built, PR #212 open"), and (agent_stage) report which step of
+its flow a delegated agent is on, for the Agents tab.
 """
 import json
 
 try:
     from . import workboard_core as core
+    from . import workboard_agents as agents
 except ImportError:  # loaded standalone (tests, tooling)
     import workboard_core as core
+    import workboard_agents as agents
 
 BOARD = {
     "name": "workboard_board",
@@ -40,11 +42,32 @@ NOTE = {
     "parameters": {
         "type": "object",
         "properties": {
-            "key": {"type": "string", "description": "Jira key, e.g. SJT-2020."},
+            "key": {"type": "string", "description": "Jira key, e.g. ABC-2020."},
             "text": {"type": "string", "description": "What you did, one short line (max 280 chars)."},
             "title": {"type": "string", "description": "Optional ticket title, for the activity feed."},
         },
         "required": ["key", "text"],
+    },
+}
+
+STAGE = {
+    "name": "agent_stage",
+    "description": (
+        "Report which step of its workflow you (a delegated agent) are on, so the user's Workboard Agents tab shows it, "
+        "e.g. stage='coding' when you start writing code, 'self_review' before reviewing your own diff, 'ci' while "
+        "waiting on CI, 'in_review' once the PR is up, 'fixing' when addressing review comments, 'done' at the end. "
+        "Call it at every step change; it's cheap and read-only for everything else (doesn't touch Jira or git). Step "
+        "ids come from the user's flows (the result lists them if yours isn't one). Pass key (e.g. the ticket key) if "
+        "you're not a delegated subagent."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "stage": {"type": "string", "description": "Step id, lowercase, e.g. coding, self_review, ci, in_review, fixing, done."},
+            "key": {"type": "string", "description": "Optional card key (e.g. ABC-123 or #42). Defaults to the key in your task."},
+            "note": {"type": "string", "description": "Optional short note, e.g. 'PR #42 open' (max 200 chars)."},
+        },
+        "required": ["stage"],
     },
 }
 
@@ -67,9 +90,17 @@ def _note(args):
     return {"ok": True, "note": core.add_note(args.get("key", ""), args.get("text", ""), args.get("title", ""), by="Hermes")}
 
 
-def _wrap(fn):
-    def handler(args, **_kw):
+def _stage(args, task_id=None):
+    # task_id is the calling subagent's id (Hermes passes it to every tool handler); it maps the report
+    # to the exact delegation task. A top-level agent has none and must pass key.
+    return {"ok": True, **agents.report_stage(args.get("stage", ""), args.get("key", ""), args.get("note", ""), task_id=task_id)}
+
+
+def _wrap(fn, wants_task=False):
+    def handler(args, task_id=None, **_kw):
         try:
+            if wants_task:
+                return json.dumps(fn(args or {}, task_id=task_id))
             return json.dumps(fn(args or {}))
         except core.WorkboardError as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -88,7 +119,17 @@ def _available() -> bool:
         return False
 
 
+def _agents_on() -> bool:
+    try:
+        return agents.agents_enabled()
+    except Exception:
+        return False
+
+
 def register(ctx):
     for schema, fn in TOOLS:
         ctx.register_tool(name=schema["name"], toolset="workboard", schema=schema, handler=_wrap(fn),
                           check_fn=_available, description=schema["description"], emoji="🗂️")
+    # No Jira needed: the Agents tab works on Hermes's own transcripts.
+    ctx.register_tool(name=STAGE["name"], toolset="workboard", schema=STAGE, handler=_wrap(_stage, wants_task=True),
+                      check_fn=_agents_on, description=STAGE["description"], emoji="🤖")

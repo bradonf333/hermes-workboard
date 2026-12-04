@@ -1,11 +1,14 @@
 /**
  * Workboard: your Jira board (+ Asana) as a Hermes Desktop page.
  *
- * Two views over the same data:
+ * Three views:
  *  - Board: the Jira board's own columns, your tickets in its open sprints, recent Done.
+ *    Cards a delegated agent is working on carry a small agent badge.
  *  - Focus: what's in flight (In Progress / Code Review style columns), what just moved
  *    (Jira history + notes the agent left), and a compact rest-of-board.
- * Asana tasks sit under both. All data comes from the gateway via ctx.rest.
+ *  - Agents: Hermes's delegated agents as cards in the steps of your flows. Read-only:
+ *    nothing here stops or steers an agent.
+ * Asana tasks sit under Board and Focus. All data comes from the gateway via ctx.rest.
  */
 import { Button, Codicon, Input, PALETTE_AREA, ROUTES_AREA, SIDEBAR_NAV_AREA, host } from '@hermes/plugin-sdk'
 import { useCallback, useEffect, useMemo, useState } from 'react'
@@ -13,7 +16,8 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'workboard'
 const PAGE = '/workboard'
-const VERSION = '0.1.0'
+const VERSION = '0.2.0'
+const CHANGELOG = 'https://github.com/bradonf333/hermes-workboard/blob/main/CHANGELOG.md'
 const POLL_MS = 2 * 60 * 1000
 const FRESH_MS = 24 * 60 * 60 * 1000 // notes/moves younger than this glow
 const FOCUS_MORE = 8 // cards per compact column in Focus before "+N more"
@@ -44,6 +48,14 @@ const ago = iso => {
 }
 const fresh = iso => Date.now() - (Date.parse(iso) || 0) < FRESH_MS
 const shortEpic = e => (e || '').split(' — ')[0].split(' (')[0]
+const mins = m => (m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`)
+/** Numeric semver compare: >0 when a is newer than b. */
+const semver = (a, b) => {
+  const pa = String(a || '').split('.').map(n => parseInt(n, 10) || 0)
+  const pb = String(b || '').split('.').map(n => parseInt(n, 10) || 0)
+  for (let i = 0; i < 3; i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0)
+  return 0
+}
 
 /** Columns whose cards count as "in flight" for Focus: everything between the first and last column. */
 // 5+ columns (To Do, In Progress, Code Review, QA, Done): the middle ones minus the last-but-one (QA waits on others).
@@ -62,12 +74,24 @@ const S = {
 const JIRA = '#4c7ef3'
 const ASANA = '#e8628a'
 const GLOW = '#2fe39a'
+const RED = 'var(--ui-red, #e5534b)'
+const OK = '#3fb27f'
+const WARN = '#e0a63a'
+const MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+const chipStyle = tone => {
+  const c = { ok: OK, warn: WARN, bad: '#e5534b', acc: JIRA }[tone]
+  return {
+    display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 10.5, padding: '1px 7px', borderRadius: 10, whiteSpace: 'nowrap',
+    background: c ? `color-mix(in srgb, ${c} 17%, transparent)` : 'var(--ui-bg-secondary)', color: c ? `color-mix(in srgb, ${c} 75%, var(--ui-text-primary))` : 'var(--ui-text-tertiary)'
+  }
+}
+const Chip = ({ tone, children, ...rest }) => jsx('span', { ...rest, style: chipStyle(tone), children })
 
 function Dot({ color }) {
   return jsx('span', { style: { width: 8, height: 8, borderRadius: '50%', background: color, display: 'inline-block' } })
 }
 
-function Tabs({ value, onChange }) {
+function Tabs({ value, onChange, agents }) {
   const tab = (id, label, icon) => jsxs('button', {
     onClick: () => onChange(id),
     'data-tab': id,
@@ -81,13 +105,32 @@ function Tabs({ value, onChange }) {
   })
   return jsxs('div', {
     style: { display: 'flex', gap: 2, padding: 2, borderRadius: 8, background: 'var(--ui-bg-secondary)' },
-    children: [tab('board', 'Board', 'layout'), tab('focus', 'Focus', 'target')]
+    children: [tab('board', 'Board', 'layout'), tab('focus', 'Focus', 'target'), agents && tab('agents', 'Agents', 'hubot')]
   })
 }
 
 // ------------------------------------------------------------------ cards
 
-function TicketCard({ c, onOpen, compact, recent }) {
+function AgentBadge({ a, onOpenAgent }) {
+  const tone = a.stale || a.failed ? 'bad' : a.finished ? 'ok' : null
+  const label = a.finished
+    ? (a.failed ? `agent ${a.status}` : `agent finished${a.pr ? ` · PR ${a.pr}` : ''}`)
+    : `${a.stage_label} · ${mins(a.stage_min)}${a.stale ? ` · idle ${mins(a.idle_min)}` : a.waiting ? ' · waiting' : ''}`
+  return jsxs('div', {
+    'data-agent-badge': a.key,
+    'data-tone': tone || 'run',
+    title: 'Agent working on this ticket (read-only)',
+    onClick: e => { e.stopPropagation(); onOpenAgent(a.id) },
+    style: {
+      display: 'flex', alignItems: 'center', gap: 6, marginTop: 7, padding: '3px 8px', borderRadius: 6, fontSize: 11, cursor: 'pointer',
+      background: tone === 'bad' ? 'color-mix(in srgb, #e5534b 16%, transparent)' : tone === 'ok' ? 'color-mix(in srgb, #3fb27f 14%, transparent)' : 'var(--ui-bg-secondary)',
+      color: 'var(--ui-text-secondary)'
+    },
+    children: [!a.finished && jsx(Dot, { color: a.stale ? '#e5534b' : OK }), `🤖 ${label}`]
+  })
+}
+
+function TicketCard({ c, onOpen, compact, recent, agent, onOpenAgent }) {
   const glow = (c.note && fresh(c.note.at)) || recent
   const bug = /bug/i.test(c.type)
   const high = /highest|high|critical|major|blocker/i.test(c.priority || '')
@@ -118,7 +161,8 @@ function TicketCard({ c, onOpen, compact, recent }) {
           c.points != null && jsx('span', { style: S.count, children: String(c.points) })
         ]
       }),
-      !compact && c.note && jsx('div', { 'data-note': c.key, style: { marginTop: 6, fontSize: 11, color: GLOW }, children: `● ${c.note.text} · ${ago(c.note.at)}` })
+      !compact && c.note && jsx('div', { 'data-note': c.key, style: { marginTop: 6, fontSize: 11, color: GLOW }, children: `● ${c.note.text} · ${ago(c.note.at)}` }),
+      !compact && agent && jsx(AgentBadge, { a: agent, onOpenAgent })
     ]
   })
 }
@@ -145,7 +189,7 @@ function AsanaCard({ t, onOpen }) {
 
 // ------------------------------------------------------------------ views
 
-function Column({ name, cards, onOpen, recentKeys, compact, limit, sub }) {
+function Column({ name, cards, onOpen, recentKeys, compact, limit, sub, agentByKey, onOpenAgent }) {
   const shown = limit ? cards.slice(0, limit) : cards
   return jsxs('div', {
     'data-column': name,
@@ -155,7 +199,7 @@ function Column({ name, cards, onOpen, recentKeys, compact, limit, sub }) {
       jsxs('div', {
         style: { display: 'flex', flexDirection: 'column', gap: compact ? 5 : 8, overflowY: 'auto', minHeight: 0 },
         children: [
-          ...shown.map(c => jsx(TicketCard, { c, onOpen, compact, recent: recentKeys.has(c.key) }, c.key)),
+          ...shown.map(c => jsx(TicketCard, { c, onOpen, compact, recent: recentKeys.has(c.key), agent: agentByKey?.get(c.key), onOpenAgent }, c.key)),
           cards.length === 0 && jsx('div', { style: { ...S.faint, fontSize: 12, padding: 6 }, children: 'Nothing here' }),
           limit && cards.length > limit && jsx('div', { style: { ...S.faint, fontSize: 11, padding: 4 }, children: `+${cards.length - limit} more` })
         ]
@@ -164,12 +208,12 @@ function Column({ name, cards, onOpen, recentKeys, compact, limit, sub }) {
   })
 }
 
-function BoardView({ data, cards, onOpen, recentKeys }) {
+function BoardView({ data, cards, onOpen, recentKeys, agentByKey, onOpenAgent }) {
   const last = data.columns[data.columns.length - 1]
   return jsx('div', {
     style: { display: 'flex', gap: 10, minHeight: 0, height: '100%', overflowX: 'auto' },
     children: data.columns.map(col => jsx(Column, {
-      name: col, cards: cards.filter(c => c.column === col), onOpen, recentKeys,
+      name: col, cards: cards.filter(c => c.column === col), onOpen, recentKeys, agentByKey, onOpenAgent,
       sub: col === last && data.done_days ? `last ${data.done_days} days` : null
     }, col))
   })
@@ -256,6 +300,245 @@ function AsanaSection({ asana, filter, onOpen }) {
   })
 }
 
+// ------------------------------------------------------------------ agents (read-only)
+
+/** Polls /agents every poll_seconds while `active` and the window is visible. */
+function useAgents(active) {
+  const [data, setData] = useState(null)
+  const [error, setError] = useState(null)
+  const load = useCallback(() => rest.get('/agents').then(d => { setData(d); setError(null) }, e => setError(errText(e))), [])
+  const pollMs = Math.max(5, data?.poll_seconds || 15) * 1000
+  useEffect(() => {
+    if (!active) return
+    let t = null
+    const visible = () => document.visibilityState !== 'hidden'
+    const start = () => { if (!t) t = setInterval(() => visible() && load(), pollMs) }
+    const stop = () => { clearInterval(t); t = null }
+    const onVis = () => { if (visible()) { load(); start() } else stop() }
+    if (visible()) { load(); start() }
+    document.addEventListener('visibilitychange', onVis)
+    return () => { stop(); document.removeEventListener('visibilitychange', onVis) }
+  }, [active, load, pollMs])
+  return { data, error, reload: load }
+}
+
+/** Board badge source: per card key, the running agent (newest) or else the most recently finished one. */
+const agentsByKey = agents => {
+  const m = new Map()
+  for (const a of agents || []) {
+    const cur = m.get(a.key)
+    if (!cur || (cur.finished && !a.finished) || (cur.finished === a.finished && a.started > cur.started)) m.set(a.key, a)
+  }
+  return m
+}
+
+function AgentCard({ a, onOpen }) {
+  const edge = a.stale || a.failed ? '#e5534b' : a.finished ? OK : JIRA
+  return jsxs('div', {
+    'data-agent': a.id,
+    onClick: () => onOpen(a.id),
+    title: a.goal,
+    style: { background: 'var(--ui-bg-elevated)', border: S.border, borderLeft: `3px solid ${edge}`, borderRadius: 8, padding: '8px 10px', cursor: 'pointer', fontSize: 12.5 },
+    children: [
+      jsxs('div', {
+        style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 },
+        children: [
+          !a.finished && jsx('span', { 'data-dot': a.stale ? 'stale' : 'active', children: jsx(Dot, { color: a.stale ? '#e5534b' : OK }) }),
+          jsx('span', { style: { color: JIRA, fontWeight: 600 }, children: a.key }),
+          jsx('span', { style: { flex: 1 } }),
+          jsx('span', { style: S.faint, title: a.finished ? 'total running time' : 'time in this step', children: mins(a.finished ? a.running_min : a.stage_min) })
+        ]
+      }),
+      jsx('div', { style: { color: 'var(--ui-text-primary)', lineHeight: 1.35, marginTop: 5, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }, children: a.title }),
+      a.last_action && jsx('div', { 'data-last': true, style: { fontFamily: MONO, fontSize: 11, marginTop: 6, color: 'var(--ui-text-tertiary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }, children: `› ${a.last_action}` }),
+      jsxs('div', {
+        style: { display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 6 },
+        children: [
+          a.pr && jsx(Chip, { tone: 'acc', children: `PR ${a.pr}` }),
+          a.ci && jsx(Chip, { tone: 'warn', children: 'CI running' }),
+          a.waiting && !a.ci && !a.stale && jsx(Chip, { children: 'waiting' }),
+          a.stale && jsx(Chip, { tone: 'bad', 'data-stale': true, children: `stuck? ${mins(a.idle_min)} idle` }),
+          a.finished && !a.failed && jsx(Chip, { tone: 'ok', children: '✓ done' }),
+          a.failed && jsx(Chip, { tone: 'bad', children: a.status })
+        ]
+      })
+    ]
+  })
+}
+
+function AgentsView({ data, error, onOpen }) {
+  const flows = data?.flows || []
+  const counts = useMemo(() => {
+    const m = {}
+    for (const a of data?.agents || []) m[a.flow] = (m[a.flow] || 0) + 1
+    return m
+  }, [data])
+  // Flows with agents first; the catch-all "Other agents" only when something landed there.
+  const shown = flows.filter(f => f.id !== 'default' || counts[f.id])
+  const [pick, setPick] = useState(() => api.storage.get('agentFlow', null))
+  const busiest = [...shown].sort((a, b) => (counts[b.id] || 0) - (counts[a.id] || 0))[0]
+  const flow = shown.find(f => f.id === pick) || busiest || shown[0]
+  const choose = id => { setPick(id); api.storage.set('agentFlow', id) }
+  if (error && !data) return jsx('div', { 'data-agents-error': true, style: { color: RED, fontSize: 12.5, padding: 8 }, children: `Couldn't load agents: ${error}` })
+  if (!data) return jsx('div', { style: { ...S.faint, padding: 8 }, children: 'Loading agents…' })
+  const list = (data.agents || []).filter(a => flow && a.flow === flow.id)
+  return jsxs('div', {
+    'data-agents-view': true,
+    style: { display: 'flex', flexDirection: 'column', gap: 10, height: '100%', minHeight: 0 },
+    children: [
+      error && jsx('div', { 'data-agents-error': true, style: { color: RED, fontSize: 12 }, children: error }),
+      data.errors?.length > 0 && jsx('div', { style: { ...S.faint, fontSize: 11 }, title: data.errors.map(e => `${e.delegation_id}: ${e.error}`).join('\n'), children: `${data.errors.length} transcript(s) couldn't be read` }),
+      jsx('div', {
+        style: { display: 'flex', gap: 6, flexWrap: 'wrap' },
+        children: shown.map(f => jsxs('button', {
+          'data-flow-tab': f.id,
+          onClick: () => choose(f.id),
+          style: {
+            display: 'flex', gap: 6, alignItems: 'center', padding: '4px 12px', borderRadius: 999, fontSize: 12, cursor: 'pointer', color: 'inherit',
+            background: flow?.id === f.id ? `color-mix(in srgb, ${JIRA} 16%, transparent)` : 'transparent',
+            border: `1px solid ${flow?.id === f.id ? JIRA : 'var(--ui-stroke-secondary)'}`
+          },
+          children: [f.label, jsx('span', { style: S.faint, children: counts[f.id] || 0 })]
+        }, f.id))
+      }),
+      data.agents.length === 0 && jsxs('div', {
+        'data-agents-empty': true,
+        style: { ...S.muted, fontSize: 13, padding: '30px 8px', textAlign: 'center' },
+        children: [jsx('div', { style: { fontSize: 15, color: 'var(--ui-text-secondary)', marginBottom: 6 }, children: 'No agents running' }),
+          `When Hermes delegates work to agents, they show up here in your flow's steps. Finished agents stay for ${data.finished_hours}h.`]
+      }),
+      data.agents.length > 0 && flow && jsx('div', {
+        style: { display: 'flex', gap: 10, minHeight: 360, flex: 1, overflowX: 'auto' },
+        children: flow.stages.map(st => {
+          const cards = list.filter(a => a.stage === st.id)
+          return jsxs('div', {
+            'data-stage': st.id,
+            style: { ...S.column, minWidth: 160, boxSizing: 'border-box' },
+            children: [
+              jsxs('div', { style: { ...S.section, padding: '2px 2px 8px' }, children: [st.label, jsx('span', { style: { flex: 1 } }), jsx('span', { style: S.count, children: cards.length })] }),
+              jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, overflowY: 'auto', minHeight: 0 }, children: cards.map(a => jsx(AgentCard, { a, onOpen }, a.id)) })
+            ]
+          }, st.id)
+        })
+      })
+    ]
+  })
+}
+
+const Backdrop = ({ onClose }) => jsx('div', { onClick: onClose, style: { position: 'absolute', inset: 0, background: 'rgba(0,0,0,.55)', zIndex: 19 } })
+const drawerStyle = { position: 'absolute', top: 0, right: 0, bottom: 0, width: 'min(460px, 92%)', background: 'var(--ui-bg-elevated)', borderLeft: S.border, boxShadow: '-12px 0 30px rgba(0,0,0,.35)', padding: 16, overflowY: 'auto', zIndex: 20, fontSize: 12.5 }
+const useEsc = onClose => useEffect(() => {
+  const onKey = e => e.key === 'Escape' && onClose()
+  window.addEventListener('keydown', onKey)
+  return () => window.removeEventListener('keydown', onKey)
+}, [onClose])
+
+function AgentDrawer({ a, onClose }) {
+  useEsc(onClose)
+  return jsxs('div', {
+    'data-agent-drawer': a.id,
+    style: drawerStyle,
+    children: [
+      jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 8 }, children: [
+        jsx('span', { style: { color: JIRA, fontWeight: 700 }, children: a.key }),
+        jsx(Chip, { children: a.stage_label }),
+        jsx('span', { style: { flex: 1 } }),
+        jsx('button', { title: 'Close', onClick: onClose, style: { background: 'none', border: 'none', color: 'inherit', cursor: 'pointer' }, children: jsx(Codicon, { name: 'close', size: 14 }) })
+      ] }),
+      jsx('div', { style: { fontSize: 14.5, fontWeight: 600, color: 'var(--ui-text-primary)', margin: '10px 0', lineHeight: 1.4 }, children: a.goal }),
+      jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 5 }, children: [
+        a.pr && jsx(Chip, { tone: 'acc', children: `PR ${a.pr}` }),
+        jsx(Chip, { children: `${a.flow_label} flow` }),
+        jsx(Chip, { children: a.finished ? `ran ${mins(a.running_min)}` : `running ${mins(a.running_min)}` }),
+        a.stale && jsx(Chip, { tone: 'bad', children: `no activity ${mins(a.idle_min)}` }),
+        a.waiting && !a.stale && jsx(Chip, { children: 'in a long wait' }),
+        a.ci && jsx(Chip, { tone: 'warn', children: 'CI running' }),
+        a.failed && jsx(Chip, { tone: 'bad', children: a.status }),
+        jsx(Chip, { title: 'How the step was decided', children: a.stage_source === 'reported' ? 'step reported by the agent' : a.stage_source === 'hint' ? 'step guessed from tool calls' : 'no step reported' })
+      ] }),
+      a.note && jsx('div', { style: { color: GLOW, marginTop: 10 }, children: `● ${a.note}` }),
+      jsx('div', {
+        'data-timeline': true,
+        style: { borderLeft: '2px solid var(--ui-stroke-secondary)', margin: '14px 0 16px 6px', paddingLeft: 14 },
+        children: a.timeline.map(t => jsxs('div', {
+          'data-step': t.id, 'data-state': t.state,
+          style: { position: 'relative', margin: '7px 0', color: t.state === 'todo' ? 'var(--ui-text-tertiary)' : 'var(--ui-text-primary)', fontWeight: t.state === 'current' ? 600 : 400 },
+          children: [
+            jsx('span', { style: { position: 'absolute', left: -20, top: 4, width: 10, height: 10, borderRadius: '50%', background: t.state === 'done' ? OK : t.state === 'current' ? JIRA : 'var(--ui-stroke-secondary)', boxShadow: t.state === 'current' ? `0 0 0 3px color-mix(in srgb, ${JIRA} 30%, transparent)` : 'none' } }),
+            t.label,
+            t.state === 'current' && jsx('span', { style: { ...S.muted, fontWeight: 400 }, children: ` · ${mins(a.stage_min)}` })
+          ]
+        }, t.id))
+      }),
+      jsx('div', { style: { ...S.section, marginBottom: 6 }, children: 'Recent actions' }),
+      a.actions.length === 0 && jsx('div', { style: S.faint, children: 'No tool calls yet.' }),
+      ...a.actions.map((x, i) => jsxs('div', {
+        'data-action': i,
+        style: { display: 'flex', gap: 8, fontFamily: MONO, fontSize: 11, padding: '3px 0', borderBottom: S.border, color: 'var(--ui-text-secondary)' },
+        children: [jsx('span', { style: { ...S.faint, flexShrink: 0 }, children: (x.at || '').slice(11, 16) }), jsx('span', { style: { whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }, title: x.text, children: x.text })]
+      }, i)),
+      jsx('div', { 'data-readonly-note': true, style: { ...S.muted, fontSize: 11, marginTop: 12 }, children: 'Read-only. To steer or stop this agent, go back to the chat that started it.' })
+    ]
+  })
+}
+
+function FlowsPanel({ data, onClose }) {
+  useEsc(onClose)
+  const flows = data?.flows || []
+  const userJson = JSON.stringify(flows.filter(f => f.id !== 'default').map(f => ({ id: f.id, label: f.label, match: f.match, stages: f.stages.map(s => (s.hints?.length ? { id: s.id, label: s.label, hints: s.hints } : { id: s.id, label: s.label })) })), null, 2)
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(userJson); host.notify({ kind: 'success', message: 'Flows JSON copied' }) } catch (e) { host.notify({ kind: 'error', message: errText(e) }) }
+  }
+  return jsxs('div', {
+    'data-flows-panel': true,
+    style: drawerStyle,
+    children: [
+      jsxs('div', { style: { display: 'flex', alignItems: 'center' }, children: [
+        jsx('div', { style: { fontSize: 15, fontWeight: 600, color: 'var(--ui-text-primary)' }, children: 'Flows' }),
+        jsx('span', { style: { flex: 1 } }),
+        jsx('button', { title: 'Close', onClick: onClose, style: { background: 'none', border: 'none', color: 'inherit', cursor: 'pointer' }, children: jsx(Codicon, { name: 'close', size: 14 }) })
+      ] }),
+      jsxs('div', { style: { ...S.muted, fontSize: 12, margin: '8px 0 12px', lineHeight: 1.5 }, children: [
+        'Each flow is a list of steps. Agents report a step id with the ', jsx('code', { children: 'agent_stage' }), ' tool; if one never reports, a step\'s hints (regexes) are matched against its recent tool calls. Cards match a flow by key pattern; anything unmatched uses the Other agents flow. ',
+        `Flagged "stuck?" after ${data?.stale_minutes ?? 15} min without activity (long waits excepted).`
+      ] }),
+      data?.flow_errors?.length > 0 && jsx('div', { 'data-flow-errors': true, style: { color: RED, fontSize: 12, marginBottom: 10 }, children: data.flow_errors.map((e, i) => jsx('div', { children: e }, i)) }),
+      ...flows.map(f => jsxs('div', {
+        'data-flow': f.id,
+        style: { border: S.border, borderRadius: 8, padding: 10, marginBottom: 10, background: 'color-mix(in srgb, var(--ui-bg-secondary) 45%, transparent)' },
+        children: [
+          jsx('div', { style: { fontWeight: 600, color: 'var(--ui-text-primary)' }, children: f.label }),
+          jsx('div', { style: { ...S.faint, fontSize: 11, margin: '2px 0 6px' }, children: f.id === 'default' ? 'Agents no other flow matches' : `Matches cards: ${f.match.join(', ')}` }),
+          ...f.stages.map(st => jsxs('div', {
+            style: { display: 'flex', gap: 8, alignItems: 'baseline', padding: '4px 6px', borderRadius: 6, background: 'var(--ui-bg-elevated)', margin: '3px 0' },
+            children: [jsx('span', { style: { flex: 1, color: 'var(--ui-text-primary)' }, children: st.label }),
+              st.hints?.length > 0 && jsx('span', { style: { fontFamily: MONO, fontSize: 10.5, ...S.faint, maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: st.hints.join('  |  '), children: st.hints.join(' | ') }),
+              jsx('code', { style: { fontSize: 11, ...S.muted }, children: st.id })]
+          }, st.id))
+        ]
+      }, f.id)),
+      jsxs('div', { style: { display: 'flex', gap: 8, marginTop: 6 }, children: [
+        jsx(Button, { size: 'sm', onClick: () => host.navigate(`/settings?tab=plugins&plugin=${ID}`), children: 'Edit in plugin settings' }),
+        jsx(Button, { size: 'sm', variant: 'ghost', onClick: copy, children: 'Copy as JSON' })
+      ] }),
+      jsx('div', { style: { ...S.faint, fontSize: 11, marginTop: 8 }, children: 'Settings → Plugins → Workboard → Flows. Paste the copied JSON there to start from these.' })
+    ]
+  })
+}
+
+function WhatsNew({ onDismiss }) {
+  return jsxs('div', {
+    'data-whats-new': true,
+    style: { display: 'flex', alignItems: 'center', gap: 10, margin: '10px 16px 0', padding: '8px 12px', borderRadius: 8, fontSize: 12.5, background: `color-mix(in srgb, ${JIRA} 14%, transparent)`, color: 'var(--ui-text-secondary)' },
+    children: [
+      jsx(Codicon, { name: 'sparkle', size: 14 }),
+      jsxs('span', { style: { flex: 1 }, children: [jsx('b', { children: `Workboard ${VERSION}: ` }), 'a read-only Agents tab shows what your delegated agents are doing, step by step, and Jira cards they work on get an agent badge. Set up your own flows in the plugin settings.'] }),
+      jsx(Button, { size: 'sm', variant: 'ghost', onClick: () => openUrl(CHANGELOG), children: 'Changelog' }),
+      jsx(Button, { size: 'sm', variant: 'ghost', onClick: onDismiss, children: 'Dismiss' })
+    ]
+  })
+}
+
 // ------------------------------------------------------------------ drawer
 
 function Drawer({ item, onClose, onNoteCleared }) {
@@ -318,7 +601,7 @@ function Drawer({ item, onClose, onNoteCleared }) {
 
 // ------------------------------------------------------------------ page
 
-function Setup({ status, onRecheck }) {
+function Setup({ status, onRecheck, onAgents }) {
   return jsxs('div', {
     style: { maxWidth: 520, margin: '60px auto', display: 'flex', flexDirection: 'column', gap: 10, fontSize: 13 },
     children: [
@@ -327,8 +610,10 @@ function Setup({ status, onRecheck }) {
       status?.jira_error && jsx('div', { style: { color: 'var(--ui-red, #e5534b)' }, children: status.jira_error }),
       jsxs('div', { style: { display: 'flex', gap: 8 }, children: [
         jsx(Button, { size: 'sm', onClick: () => host.navigate(`/settings?tab=plugins&plugin=${ID}`), children: 'Open plugin settings' }),
-        jsx(Button, { size: 'sm', variant: 'ghost', onClick: onRecheck, children: 'Check again' })
-      ] })
+        jsx(Button, { size: 'sm', variant: 'ghost', onClick: onRecheck, children: 'Check again' }),
+        onAgents && jsx(Button, { size: 'sm', variant: 'ghost', onClick: onAgents, children: 'Show agents' })
+      ] }),
+      onAgents && jsx('div', { style: { ...S.faint, fontSize: 12 }, children: 'The Agents tab works without Jira: it shows what your delegated Hermes agents are doing.' })
     ]
   })
 }
@@ -343,6 +628,9 @@ function Workboard() {
   const [view, setView] = useState(() => api.storage.get('view', 'board'))
   const [filter, setFilter] = useState('')
   const [open, setOpen] = useState(null)
+  const [agentOpen, setAgentOpen] = useState(null)
+  const [flowsOpen, setFlowsOpen] = useState(false)
+  const [seen, setSeen] = useState(() => api.storage.get('seenVersion', null))
 
   const loadStatus = useCallback(() => rest.get('/status').then(setStatus, e => setStatus({ jira: false, jira_error: errText(e) })), [])
   const load = useCallback(async (refresh = false) => {
@@ -364,9 +652,15 @@ function Workboard() {
     }
   }, [])
 
+  const agentsOn = !!status?.agents
+  const shownView = view === 'agents' && !agentsOn ? 'board' : view
+  const [badgesOff, setBadgesOff] = useState(false)
+  const ag = useAgents(agentsOn && (shownView === 'agents' || (shownView === 'board' && !!status?.jira && !badgesOff)))
+  useEffect(() => { if (ag.data) setBadgesOff(ag.data.badges === false) }, [ag.data])
+
   useEffect(() => {
     loadStatus()
-    const off = host.onEvent?.(`plugin.${ID}.settings.changed`, () => { loadStatus(); load(true) })
+    const off = host.onEvent?.(`plugin.${ID}.settings.changed`, () => { loadStatus(); load(true); ag.reload() })
     return () => off?.()
   }, [loadStatus, load])
   useEffect(() => {
@@ -377,14 +671,22 @@ function Workboard() {
     window.addEventListener('focus', onFocus)
     return () => { clearInterval(t); window.removeEventListener('focus', onFocus) }
   }, [status?.jira, load])
+  // Brand-new installs (nothing connected yet) never need the What's new banner.
+  useEffect(() => {
+    if (status && !status.jira && !seen) { api.storage.set('seenVersion', VERSION); setSeen(VERSION) }
+  }, [status, seen])
 
   const changeView = v => { setView(v); api.storage.set('view', v) }
   const q = filter.trim().toLowerCase()
   const cards = useMemo(() => (data?.cards || []).filter(c => !q || `${c.key} ${c.title} ${c.epic || ''}`.toLowerCase().includes(q)), [data, q])
   const recentKeys = useMemo(() => new Set(events.filter(e => e.kind === 'move' && Date.now() - Date.parse(e.at) < 2 * 3600 * 1000).map(e => e.key)), [events])
+  const agentByKey = useMemo(() => (ag.data?.badges ? agentsByKey(ag.data.agents) : null), [ag.data])
+  const openAgent = ag.data?.agents?.find(a => a.id === agentOpen)
 
   if (!status) return jsx('div', { style: { padding: 20, ...S.faint }, children: 'Loading…' })
-  if (!status.jira) return jsx(Setup, { status, onRecheck: loadStatus })
+  const needsPanelUpdate = status.version && semver(status.version, VERSION) > 0
+  const agentsHeader = ag.data && agentsOn && `${ag.data.running} agent${ag.data.running === 1 ? '' : 's'} running${ag.data.need_look ? ` · ${ag.data.need_look} need${ag.data.need_look === 1 ? 's' : ''} a look` : ''}`
+  const setup = !status.jira && shownView !== 'agents'
 
   return jsxs('div', {
     style: { position: 'relative', display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, color: 'var(--ui-text-secondary)' },
@@ -393,27 +695,38 @@ function Workboard() {
         style: { display: 'flex', alignItems: 'center', gap: 12, padding: '10px 16px', borderBottom: S.border, flexWrap: 'wrap' },
         children: [
           jsx('div', { style: { fontSize: 15, fontWeight: 600, color: 'var(--ui-text-primary)' }, children: 'Workboard' }),
-          data && jsx('span', { style: { ...S.muted, fontSize: 12 }, children: `${data.board.name} · ${data.cards.length} tickets · updated ${ago(data.fetched_at)}` }),
+          data && shownView !== 'agents' && jsx('span', { style: { ...S.muted, fontSize: 12 }, children: `${data.board.name} · ${data.cards.length} tickets · updated ${ago(data.fetched_at)}` }),
+          agentsHeader && jsx('span', { 'data-agents-summary': true, style: { ...S.muted, fontSize: 12 }, children: agentsHeader }),
           jsx('span', { style: { flex: 1 } }),
-          jsx(Tabs, { value: view, onChange: changeView }),
-          jsx('div', { style: { width: 220 }, children: jsx(Input, { placeholder: 'Search tickets…', value: filter, onChange: e => setFilter(e.target.value) }) }),
-          jsx(Button, { size: 'sm', variant: 'ghost', onClick: () => load(true), children: jsxs('span', { style: { display: 'flex', alignItems: 'center', gap: 5 }, children: [jsx(Codicon, { name: loading ? 'loading' : 'refresh', size: 13 }), 'Refresh'] }) })
+          (status.jira || agentsOn) && jsx(Tabs, { value: shownView, onChange: changeView, agents: agentsOn }),
+          shownView !== 'agents' && status.jira && jsx('div', { style: { width: 220 }, children: jsx(Input, { placeholder: 'Search tickets…', value: filter, onChange: e => setFilter(e.target.value) }) }),
+          agentsOn && (shownView === 'agents' || shownView === 'board') && jsx(Button, { size: 'sm', variant: 'ghost', onClick: () => setFlowsOpen(true), children: jsxs('span', { style: { display: 'flex', alignItems: 'center', gap: 5 }, children: [jsx(Codicon, { name: 'settings-gear', size: 13 }), 'Flows'] }) }),
+          !setup && jsx(Button, { size: 'sm', variant: 'ghost', onClick: () => (shownView === 'agents' ? ag.reload() : (load(true), agentsOn && ag.reload())), children: jsxs('span', { style: { display: 'flex', alignItems: 'center', gap: 5 }, children: [jsx(Codicon, { name: loading ? 'loading' : 'refresh', size: 13 }), 'Refresh'] }) })
         ]
       }),
-      error && jsx('div', { style: { padding: '8px 16px', color: 'var(--ui-red, #e5534b)', fontSize: 12 }, children: error }),
-      jsx('div', {
+      needsPanelUpdate && jsx('div', { 'data-panel-update': true, style: { padding: '8px 16px', fontSize: 12, color: WARN }, children: `Panel update needed: the gateway runs Workboard ${status.version}, this page is ${VERSION}. In Capabilities → Plugins, run Install from Git → bradonf333/hermes-workboard with Force reinstall.` }),
+      status.jira && seen !== VERSION && jsx(WhatsNew, { onDismiss: () => { api.storage.set('seenVersion', VERSION); setSeen(VERSION) } }),
+      setup && jsx(Setup, { status, onRecheck: loadStatus, onAgents: agentsOn ? () => changeView('agents') : null }),
+      error && !setup && shownView !== 'agents' && jsx('div', { style: { padding: '8px 16px', color: RED, fontSize: 12 }, children: error }),
+      !setup && jsx('div', {
         style: { flex: 1, minHeight: 0, overflowY: 'auto', padding: '12px 16px 18px' },
-        children: data && jsxs('div', {
-          children: [
-            jsxs('div', { style: { ...S.section, paddingBottom: 10 }, children: [jsx(Dot, { color: JIRA }), `Jira · ${data.board.name}`, jsx('span', { style: { ...S.faint, fontWeight: 400, textTransform: 'none', letterSpacing: 0 }, children: data.only_mine ? 'my tickets in open sprints' : 'open sprints' })] }),
-            view === 'focus'
-              ? jsx(FocusView, { data, cards, events, onOpen: setOpen, recentKeys })
-              : jsx('div', { style: { height: '62vh', minHeight: 360 }, children: jsx(BoardView, { data, cards, onOpen: setOpen, recentKeys }) }),
-            jsx(AsanaSection, { asana, filter: q, onOpen: setOpen })
-          ]
-        })
+        children: shownView === 'agents'
+          ? jsx(AgentsView, { data: ag.data, error: ag.error, onOpen: setAgentOpen })
+          : data && jsxs('div', {
+            children: [
+              jsxs('div', { style: { ...S.section, paddingBottom: 10 }, children: [jsx(Dot, { color: JIRA }), `Jira · ${data.board.name}`, jsx('span', { style: { ...S.faint, fontWeight: 400, textTransform: 'none', letterSpacing: 0 }, children: data.only_mine ? 'my tickets in open sprints' : 'open sprints' })] }),
+              shownView === 'focus'
+                ? jsx(FocusView, { data, cards, events, onOpen: setOpen, recentKeys })
+                : jsx('div', { style: { height: '62vh', minHeight: 360 }, children: jsx(BoardView, { data, cards, onOpen: setOpen, recentKeys, agentByKey, onOpenAgent: setAgentOpen }) }),
+              jsx(AsanaSection, { asana, filter: q, onOpen: setOpen })
+            ]
+          })
       }),
-      open && jsx(Drawer, { item: open, onClose: () => setOpen(null), onNoteCleared: () => load(true) })
+      open && jsx(Drawer, { item: open, onClose: () => setOpen(null), onNoteCleared: () => load(true) }),
+      openAgent && jsx(Backdrop, { onClose: () => setAgentOpen(null) }),
+      openAgent && jsx(AgentDrawer, { a: openAgent, onClose: () => setAgentOpen(null) }),
+      flowsOpen && jsx(Backdrop, { onClose: () => setFlowsOpen(false) }),
+      flowsOpen && jsx(FlowsPanel, { data: ag.data, onClose: () => setFlowsOpen(false) })
     ]
   })
 }
@@ -426,7 +739,7 @@ export default {
     ctx.registerMany([
       { id: 'page', area: ROUTES_AREA, title: 'Workboard', data: { path: PAGE }, render: () => jsx(Workboard, {}) },
       { id: 'nav', area: SIDEBAR_NAV_AREA, data: { path: PAGE, label: 'Workboard', codicon: 'project' } },
-      { id: 'open', area: PALETTE_AREA, data: { id: `${ID}.open`, label: 'Open Workboard', keywords: ['jira', 'board', 'sprint', 'tickets', 'asana'], run: () => host.navigate(PAGE) } }
+      { id: 'open', area: PALETTE_AREA, data: { id: `${ID}.open`, label: 'Open Workboard', keywords: ['jira', 'board', 'sprint', 'tickets', 'asana', 'agents'], run: () => host.navigate(PAGE) } }
     ])
   }
 }

@@ -443,7 +443,7 @@ def add_note(key: str, text: str, title: str = "", by: str = "Hermes") -> dict:
     """What the agent did on a ticket ("built, PR #212 open"). Shown on the card and in Focus."""
     key = (key or "").strip().upper()
     if not re.fullmatch(r"[A-Z][A-Z0-9_]+-\d+", key):
-        raise WorkboardError("key must be a Jira key like SJT-2020", 400)
+        raise WorkboardError("key must be a Jira key like ABC-2020", 400)
     text = (text or "").strip()
     if not text:
         raise WorkboardError("text is required", 400)
@@ -523,7 +523,9 @@ def status() -> dict:
         err = None
     except WorkboardError as e:
         jira, err = False, str(e)
-    return {"jira": jira, "jira_error": err, "asana": bool(asana_token()), "version": plugin_version()}
+    agents_tab = _setting("agents_tab", True)
+    agents_tab = agents_tab.strip().lower() in ("1", "true", "yes", "on") if isinstance(agents_tab, str) else bool(agents_tab)
+    return {"jira": jira, "jira_error": err, "asana": bool(asana_token()), "agents": agents_tab, "version": plugin_version()}
 
 
 def plugin_version() -> str:

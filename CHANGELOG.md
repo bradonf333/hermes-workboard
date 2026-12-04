@@ -2,6 +2,27 @@
 
 All notable changes to Workboard for Hermes. Newest on top.
 
+## 0.2.0 (2026-12-04)
+
+- **Agents tab** (read-only): what Hermes's delegated agents are doing, as cards
+  in the steps of your flow. Each card shows the ticket key, time in the step,
+  the last tool call, a PR chip, "CI running", and "stuck? 20m idle" when an
+  agent goes quiet (known long waits like `sleep`, process waits and
+  `gh run watch` show as waiting instead). Click a card for its step timeline
+  and recent actions. Nothing on the page can stop or steer an agent.
+- **Agent badges on the Board**: a Jira card an agent is working on shows
+  "🤖 <step> · <time>" (red when stuck, "agent finished" for a while after).
+- **Flows you define**: a JSON setting with your own flows (steps, key
+  patterns, optional regex hints). The built-in default is one generic Code
+  flow; anything unmatched lands in a Running / Done flow. **⚙ Flows** shows
+  what's active.
+- **`agent_stage` tool**: delegated agents report their current step; the
+  report is matched to the exact agent that called it.
+- Header shows "N agents running · M need a look"; a one-time What's new
+  banner; a "Panel update needed" note when the gateway runs a newer version.
+- New settings (all with safe defaults): Agents tab, Agent badges, Flows, idle
+  minutes, finished-agent hours, refresh seconds, card key pattern.
+
 ## 0.1.0 (2026-11-24)
 
 - First release: your Jira board inside Hermes Desktop.

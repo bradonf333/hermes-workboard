@@ -32,15 +32,15 @@ class FakeAPI:
     def __init__(self):
         self.calls = []
         self.issues = [
-            issue("SJT-1", "Build the thing", "1", "new", status_name="Open"),
-            issue("SJT-2", "Review me", "10434", status_name="Code Review",
-                  parent={"key": "SJT-100", "fields": {"summary": "Platform — core work"}},
+            issue("ABC-1", "Build the thing", "1", "new", status_name="Open"),
+            issue("ABC-2", "Review me", "10434", status_name="Code Review",
+                  parent={"key": "ABC-100", "fields": {"summary": "Platform — core work"}},
                   sprints=[{"name": "S23", "state": "closed"}, {"name": "S24", "state": "active"}]),
-            issue("SJT-3", "QA me", "10104", status_name="Ready for Alpha Testing", type="Bug"),
-            issue("SJT-4", "Shipped", "6", "done", status_name="Closed"),
-            issue("SJT-5", "Odd status", "999", "indeterminate", status_name="Mystery"),
+            issue("ABC-3", "QA me", "10104", status_name="Ready for Alpha Testing", type="Bug"),
+            issue("ABC-4", "Shipped", "6", "done", status_name="Closed"),
+            issue("ABC-5", "Odd status", "999", "indeterminate", status_name="Mystery"),
         ]
-        self.history = {"SJT-2": [{"created": jtime(NOW - timedelta(hours=1)), "author": {"displayName": "Bradon"},
+        self.history = {"ABC-2": [{"created": jtime(NOW - timedelta(hours=1)), "author": {"displayName": "Bradon"},
                                    "items": [{"field": "status", "fromString": "In Progress", "toString": "Code Review", "to": "10434"},
                                              {"field": "assignee", "toString": "x"}]},
                                   {"created": jtime(NOW - timedelta(days=9)), "author": {"displayName": "Old"},
@@ -80,10 +80,10 @@ class FakeAPI:
             return {"key": p.rsplit("/", 1)[1], "fields": {
                 "summary": "Build the thing", "status": {"name": "Open"}, "issuetype": {"name": "Story"},
                 "description": {"type": "doc", "content": [
-                    {"type": "paragraph", "content": [{"type": "text", "text": "Hello "}, {"type": "mention", "attrs": {"text": "@Dom"}}]},
+                    {"type": "paragraph", "content": [{"type": "text", "text": "Hello "}, {"type": "mention", "attrs": {"text": "@Sam"}}]},
                     {"type": "bulletList", "content": [{"type": "listItem", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "one"}]}]}]}]},
-                "comment": {"comments": [{"author": {"displayName": "Dom"}, "created": "2026-11-20", "body": {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "lgtm"}]}]}}]},
-                "subtasks": [{"key": "SJT-9", "fields": {"summary": "sub", "status": {"statusCategory": {"key": "done"}}}}]}}
+                "comment": {"comments": [{"author": {"displayName": "Sam"}, "created": "2026-11-20", "body": {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "lgtm"}]}]}}]},
+                "subtasks": [{"key": "ABC-9", "fields": {"summary": "sub", "status": {"statusCategory": {"key": "done"}}}}]}}
         if u.netloc == "app.asana.com":
             if p.endswith("/workspaces"):
                 return {"data": [{"gid": "ws", "name": "Work"}]}
@@ -155,7 +155,7 @@ def test_board_uses_board_columns_and_filter(core, fake):
     assert b["board"] == {"id": 38, "name": "Team Board"}  # first scrum board when none chosen
     assert b["columns"] == ["To Do", "In Progress", "Code Review", "QA", "Done"]  # empty column dropped
     col = {c["key"]: c["column"] for c in b["cards"]}
-    assert col == {"SJT-1": "To Do", "SJT-2": "Code Review", "SJT-3": "QA", "SJT-4": "Done", "SJT-5": "In Progress"}
+    assert col == {"ABC-1": "To Do", "ABC-2": "Code Review", "ABC-3": "QA", "ABC-4": "Done", "ABC-5": "In Progress"}
     jql = jql_calls(fake)[0]
     assert jql.startswith("filter = 11224 AND assignee = currentUser() AND sprint in openSprints()")
     assert "statusCategoryChangedDate >= -7d" in jql
@@ -163,9 +163,9 @@ def test_board_uses_board_columns_and_filter(core, fake):
 
 def test_card_fields(core, fake):
     c = {x["key"]: x for x in core.board()["cards"]}
-    assert c["SJT-2"]["epic"] == "Platform — core work" and c["SJT-2"]["sprint"] == "S24"
-    assert c["SJT-2"]["points"] == 3 and c["SJT-3"]["type"] == "Bug" and c["SJT-4"]["done"] is True
-    assert c["SJT-1"]["url"] == "https://acme.atlassian.net/browse/SJT-1"
+    assert c["ABC-2"]["epic"] == "Platform — core work" and c["ABC-2"]["sprint"] == "S24"
+    assert c["ABC-2"]["points"] == 3 and c["ABC-3"]["type"] == "Bug" and c["ABC-4"]["done"] is True
+    assert c["ABC-1"]["url"] == "https://acme.atlassian.net/browse/ABC-1"
 
 
 def test_board_by_name_and_everyone(core, fake):
@@ -197,34 +197,34 @@ def test_search_follows_pages(core, fake):
 
 def test_activity_status_moves_within_window(core, fake):
     ev = core.activity()
-    assert [(e["key"], e["column"], e["by"]) for e in ev] == [("SJT-2", "Code Review", "Bradon")]
+    assert [(e["key"], e["column"], e["by"]) for e in ev] == [("ABC-2", "Code Review", "Bradon")]
 
 
 def test_notes_show_on_cards_and_in_activity(core, fake):
-    core.add_note("sjt-1", "built, PR #212 open", title="Build the thing")
-    card = {c["key"]: c for c in core.board()["cards"]}["SJT-1"]
+    core.add_note("abc-1", "built, PR #212 open", title="Build the thing")
+    card = {c["key"]: c for c in core.board()["cards"]}["ABC-1"]
     assert card["note"]["text"] == "built, PR #212 open"
     ev = core.activity()
-    assert ev[0]["kind"] == "note" and ev[0]["key"] == "SJT-1"  # newest first
-    assert core.clear_note("SJT-1") and "note" not in {c["key"]: c for c in core.board()["cards"]}["SJT-1"]
+    assert ev[0]["kind"] == "note" and ev[0]["key"] == "ABC-1"  # newest first
+    assert core.clear_note("ABC-1") and "note" not in {c["key"]: c for c in core.board()["cards"]}["ABC-1"]
 
 
 def test_notes_validate_and_store_owner_only(core):
     with pytest.raises(core.WorkboardError):
         core.add_note("not a key", "x")
     with pytest.raises(core.WorkboardError):
-        core.add_note("SJT-1", "  ")
-    core.add_note("SJT-1", "x" * 500)
+        core.add_note("ABC-1", "  ")
+    core.add_note("ABC-1", "x" * 500)
     p = core.data_dir() / "notes.json"
     assert stat.S_IMODE(core.data_dir().stat().st_mode) == 0o700
-    assert stat.S_IMODE(p.stat().st_mode) == 0o600 and len(json.loads(p.read_text())["SJT-1"]["text"]) == 280
+    assert stat.S_IMODE(p.stat().st_mode) == 0o600 and len(json.loads(p.read_text())["ABC-1"]["text"]) == 280
 
 
 def test_old_notes_expire(core):
-    core.add_note("SJT-1", "x")
+    core.add_note("ABC-1", "x")
     p = core.data_dir() / "notes.json"
     d = json.loads(p.read_text())
-    d["SJT-1"]["at"] = (NOW - timedelta(days=20)).isoformat()
+    d["ABC-1"]["at"] = (NOW - timedelta(days=20)).isoformat()
     p.write_text(json.dumps(d))
     assert core._active_notes() == {}
 
@@ -232,7 +232,7 @@ def test_old_notes_expire(core):
 def test_note_invalidates_board_cache(core, fake):
     core.board()
     n = len(jql_calls(fake))
-    core.add_note("SJT-1", "x")
+    core.add_note("ABC-1", "x")
     core.board()
     assert len(jql_calls(fake)) == n + 1
 
@@ -241,8 +241,8 @@ def test_note_invalidates_board_cache(core, fake):
 
 
 def test_ticket_detail_flattens_adf(core, fake):
-    t = core.ticket("SJT-1")
-    assert "Hello @Dom" in t["description"] and "• one" in t["description"]
+    t = core.ticket("ABC-1")
+    assert "Hello @Sam" in t["description"] and "• one" in t["description"]
     assert t["comments"][0]["body"] == "lgtm" and t["subtasks"][0]["done"] is True
     with pytest.raises(core.WorkboardError):
         core.ticket("../../etc")
@@ -304,7 +304,7 @@ def test_tools_register_with_check(tools, core, monkeypatch):
         def register_tool(self, **kw):
             seen.append(kw)
     tools.register(Ctx())
-    assert [s["name"] for s in seen] == ["workboard_board", "workboard_note"]
+    assert [s["name"] for s in seen] == ["workboard_board", "workboard_note", "agent_stage"]
     assert seen[0]["check_fn"]() is True
     monkeypatch.delenv("JIRA_API_TOKEN")
     assert seen[0]["check_fn"]() is False
@@ -315,14 +315,14 @@ def test_board_tool_groups_and_filters(tools, fake):
     out = h["workboard_board"]({})
     assert list(out["columns"]) == ["To Do", "In Progress", "Code Review", "QA", "Done"]
     qa = h["workboard_board"]({"column": "qa"})
-    assert list(qa["columns"]) == ["QA"] and qa["columns"]["QA"][0]["key"] == "SJT-3"
+    assert list(qa["columns"]) == ["QA"] and qa["columns"]["QA"][0]["key"] == "ABC-3"
     assert h["workboard_board"]({"column": "nope"})["ok"] is False
 
 
 def test_note_tool_errors_are_json(tools, fake):
     handler = tools._wrap(tools._note)
     assert json.loads(handler({"key": "bad", "text": "x"}))["ok"] is False
-    assert json.loads(handler({"key": "SJT-1", "text": "built"}))["note"]["by"] == "Hermes"
+    assert json.loads(handler({"key": "ABC-1", "text": "built"}))["note"]["by"] == "Hermes"
 
 
 def test_routes(core, fake):
@@ -337,12 +337,12 @@ def test_routes(core, fake):
     c = TestClient(app)
     assert c.get("/status").json()["jira"] is True
     assert len(c.get("/board").json()["cards"]) == 5
-    assert c.get("/activity").json()["events"][0]["key"] == "SJT-2"
-    assert c.get("/ticket/SJT-1").json()["title"] == "Build the thing"
+    assert c.get("/activity").json()["events"][0]["key"] == "ABC-2"
+    assert c.get("/ticket/ABC-1").json()["title"] == "Build the thing"
     assert c.get("/ticket/bad").status_code == 400
     assert len(c.get("/asana").json()["tasks"]) == 3
-    core.add_note("SJT-1", "x")
-    assert c.delete("/note/SJT-1").json() == {"cleared": True}
+    core.add_note("ABC-1", "x")
+    assert c.delete("/note/ABC-1").json() == {"cleared": True}
     body = json.dumps(c.get("/board").json()) + json.dumps(c.get("/status").json())
     assert "tok" not in body.replace("token", "")  # no secrets in responses
 

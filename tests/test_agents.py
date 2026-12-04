@@ -1,0 +1,499 @@
+"""Tests for the Agents tab backend (workboard_agents), the agent_stage tool and the /agents route.
+Transcripts are fixture dirs shaped like Hermes's cache/delegation/live/<id>/{manifest.json,task-<n>.log}."""
+import importlib
+import json
+import os
+import stat
+import sys
+import types
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+NOW = datetime.now().replace(microsecond=0)
+
+
+def hms(dt):
+    return dt.strftime("%H:%M:%S")
+
+
+def write_deleg(root, did, tasks, started=None, completed=None, raw_manifest=None):
+    """tasks: [{goal, status, events: [(minutes_ago, role, text)], idle: minutes since last write, log: bool}]"""
+    d = root / did
+    d.mkdir(parents=True)
+    started = started or NOW - timedelta(minutes=60)
+    man = {"delegation_id": did, "started": started.strftime("%Y-%m-%d %H:%M:%S"), "task_count": len(tasks),
+           "tasks": [{"index": i, "goal": t["goal"], "log": f"/elsewhere/task-{i}.log", "status": t.get("status", "running")}
+                     for i, t in enumerate(tasks)]}
+    if completed:
+        man["completed"] = completed.strftime("%Y-%m-%d %H:%M:%S")
+    (d / "manifest.json").write_text(raw_manifest if raw_manifest is not None else json.dumps(man))
+    for i, t in enumerate(tasks):
+        if t.get("log") is False:
+            continue
+        lines = ["=== Hermes subagent live transcript ===", f"delegation: {did}   task: {i}", f"goal: {t['goal']}",
+                 f"started: {started.strftime('%Y-%m-%d %H:%M:%S')}", "(append-only)", "=" * 40]
+        for ago, role, text in t.get("events", []):
+            lines.append(f"{hms(NOW - timedelta(minutes=ago))} {role:<9}| {text}")
+        p = d / f"task-{i}.log"
+        p.write_text("\n".join(lines) + "\n" + t.get("tail", ""))
+        last = NOW - timedelta(minutes=t.get("idle", 0))
+        os.utime(p, (last.timestamp(), last.timestamp()))
+    return d
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("WORKBOARD_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("WORKBOARD_LIVE_DIR", str(tmp_path / "live"))
+    (tmp_path / "live").mkdir()
+    import workboard_core as c
+    importlib.reload(c)
+    settings = {}
+    monkeypatch.setattr(c, "_plugin_settings", lambda: settings)
+    import workboard_agents as a
+    importlib.reload(a)
+    a.core = c
+    return types.SimpleNamespace(core=c, ag=a, settings=settings, live=tmp_path / "live")
+
+
+@pytest.fixture
+def registry(monkeypatch):
+    """Fake Hermes subagent registry: task_id -> {delegation_id, goal}."""
+    known = {}
+    mod = types.ModuleType("agent.subagents.registry")
+    mod.get_subagent_attribution = lambda tid: ({"subagent_id": tid, **known[tid]} if tid in known else None)
+    for name in ("agent", "agent.subagents"):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name) or types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "agent.subagents.registry", mod)
+    return known
+
+
+def run(env):
+    return env.ag.agents(now=NOW)
+
+
+def by_key(data):
+    return {a["key"]: a for a in data["agents"]}
+
+
+# ---------------------------------------------------------------- transcript reader
+
+
+def test_reads_running_and_completed(env):
+    write_deleg(env.live, "deleg_a", [{"goal": "Build ABC-12 (3 pts): the widget. PR, CI green.", "idle": 2,
+                                       "events": [(30, "tool", "-> terminal(git status)"), (29, "result", "terminal ok 0.1s: clean"),
+                                                  (2, "tool", "-> read_file(src/a.ts)")]}])
+    write_deleg(env.live, "deleg_b", [{"goal": "Fix XY-7", "status": "completed", "idle": 30,
+                                       "events": [(31, "tool", "-> patch(x)"), (30, "final", "status=completed duration=1s summary: SECRET SUMMARY")]}],
+                completed=NOW - timedelta(minutes=30))
+    d = run(env)
+    a, b = by_key(d)["ABC-12"], by_key(d)["XY-7"]
+    assert d["running"] == 1 and len(d["agents"]) == 2 and d["errors"] == []
+    assert a["title"] == "the widget. PR, CI green." and a["last_action"] == "read_file(src/a.ts)"
+    assert [x["text"] for x in a["actions"]] == ["read_file(src/a.ts)", "terminal(git status)"]  # newest first
+    assert a["idle_min"] == 2 and not a["stale"] and a["stage"] == "coding" and a["stage_source"] == "default"
+    assert b["finished"] and b["stage"] == "done" and not b["failed"]
+    assert d["agents"][0]["key"] == "ABC-12"  # running first
+
+
+def test_only_tool_one_liners_leave_the_module(env):
+    write_deleg(env.live, "deleg_a", [{"goal": "Build ABC-1", "events": [
+        (5, "user", "kickoff: PRIVATE KICKOFF"), (4, "think", "PRIVATE THOUGHT"), (4, "assistant", "PRIVATE REPLY"),
+        (3, "tool", "-> terminal(ls)"), (3, "result", "terminal ok: PRIVATE RESULT"),
+        (1, "final", "status=completed summary: PRIVATE SUMMARY")], "idle": 1}])
+    body = json.dumps(run(env))
+    assert "terminal(ls)" in body and "PRIVATE" not in body
+
+
+def test_bad_files_are_isolated(env):
+    write_deleg(env.live, "deleg_ok", [{"goal": "Build ABC-1", "idle": 1, "events": [(1, "tool", "-> terminal(ls)")]}])
+    write_deleg(env.live, "deleg_garbage", [], raw_manifest="{not json")
+    write_deleg(env.live, "deleg_notasks", [], raw_manifest=json.dumps({"delegation_id": "x"}))
+    write_deleg(env.live, "deleg_partial", [{"goal": "Build ABC-2", "idle": 1, "events": [(2, "tool", "-> terminal(make)")],
+                                             "tail": "12:3"}])  # half-written last line
+    write_deleg(env.live, "deleg_nolog", [{"goal": "Build ABC-3", "log": False}])
+    (env.live / "deleg_empty").mkdir()
+    (env.live / "deleg_weird").mkdir()
+    (env.live / "deleg_weird" / "manifest.json").write_text(json.dumps({"tasks": ["nope", {"goal": "no index"}]}))
+    d = run(env)
+    keys = set(by_key(d))
+    assert {"ABC-1", "ABC-2", "ABC-3"} <= keys
+    assert {e["delegation_id"] for e in d["errors"]} == {"deleg_garbage", "deleg_notasks", "deleg_weird"}
+    assert by_key(d)["ABC-2"]["last_action"] == "terminal(make)"
+
+
+def test_missing_root_is_empty_not_an_error(env, monkeypatch):
+    monkeypatch.setenv("WORKBOARD_LIVE_DIR", str(env.live / "nope"))
+    d = run(env)
+    assert d["agents"] == [] and d["errors"] == [] and d["running"] == 0
+
+
+def test_manifest_running_but_log_final_is_finished(env):
+    write_deleg(env.live, "deleg_a", [{"goal": "Build ABC-1", "idle": 3, "events": [
+        (4, "tool", "-> terminal(ls)"), (3, "final", "end status=interrupted exit_reason=interrupted")]}])
+    a = by_key(run(env))["ABC-1"]
+    assert a["finished"] and a["status"] == "interrupted" and a["failed"]
+
+
+def test_line_times_wrap_midnight(env, tmp_path):
+    p = tmp_path / "t.log"
+    p.write_text("started: 2026-01-01 23:50:00\n23:58:00 tool     | -> terminal(a)\n00:02:00 tool     | -> terminal(b)\n")
+    mt = datetime(2026, 1, 2, 0, 2, 30)
+    os.utime(p, (mt.timestamp(), mt.timestamp()))
+    ev = env.ag.parse_log(p)["events"]
+    assert ev[0]["at"] == datetime(2026, 1, 1, 23, 58) and ev[1]["at"] == datetime(2026, 1, 2, 0, 2)
+
+
+def test_pr_number_ignores_truncated_mentions(env):
+    write_deleg(env.live, "deleg_a", [{"goal": "Build ABC-1", "idle": 0, "events": [
+        (5, "tool", "-> terminal(gh pr view 42 --json state)"),
+        (4, "result", "terminal ok: https://github.com/o/r/pull/5 …(+885 chars)")]}])
+    assert by_key(run(env))["ABC-1"]["pr"] == "#42"
+    write_deleg(env.live, "deleg_b", [{"goal": "Build ABC-2", "idle": 0, "events": [
+        (4, "result", "terminal ok: https://github.com/o/r/pull/77\n")]}])
+    assert by_key(run(env))["ABC-2"]["pr"] == "#77"
+    write_deleg(env.live, "deleg_c", [{"goal": "Build ABC-3", "idle": 0, "events": [
+        (4, "result", "terminal ok: https://github.com/o/r/pull/61 …(+885 chars)")]}])
+    assert by_key(run(env))["ABC-3"]["pr"] is None  # '61…' may be 618: don't guess
+
+
+# ---------------------------------------------------------------- keys + titles
+
+
+def test_extract_key(env):
+    ag = env.ag
+    assert ag.extract_key("Build ABC-2184 (3 pts): x") == "ABC-2184"
+    assert ag.extract_key("Review PR #610 now that #607 merged") == "#610"
+    assert ag.extract_key("Find out whether the backup works") == "Find out whether the"
+    env.settings["agent_key_regex"] = r"T\d{3}"
+    assert ag.extract_key("do T123 and ABC-1", ag.key_regex()) == "T123"
+    env.settings["agent_key_regex"] = "(["  # broken regex falls back to the default
+    assert ag.extract_key("do ABC-9", ag.key_regex()) == "ABC-9"
+
+
+def test_short_title_strips_key_prefix(env):
+    assert env.ag.short_title("Build ABC-12 (3 pts): the widget", "ABC-12") == "the widget"
+    assert env.ag.short_title("A long preamble " * 5 + "ABC-12", "ABC-12").startswith("A long preamble")
+
+
+# ---------------------------------------------------------------- flows
+
+
+FLOWS = [
+    {"id": "web", "label": "Web", "match": ["WEB-*"], "stages": [
+        {"id": "queued", "label": "Queued"}, {"id": "coding", "label": "Coding"},
+        {"id": "self_review", "label": "Self review", "hints": ["mutate|killmatrix"]},
+        {"id": "ci", "label": "Waiting on CI", "hints": ["gh pr checks"]}, {"id": "done", "label": "Done"}]},
+    {"id": "rev", "label": "Reviews", "match": ["RV-*", "RX-*"], "stages": [
+        {"id": "reading", "label": "Reading"}, {"id": "testing", "label": "Testing", "hints": ["pytest"]}, {"id": "done", "label": "Done"}]},
+]
+
+
+def test_default_flow_is_generic(env):
+    fl, errs = env.ag.flows()
+    assert [f["id"] for f in fl] == ["code", "default"] and errs == []
+    assert [s["label"] for s in fl[0]["stages"]] == ["Queued", "Coding", "Self review", "Waiting on CI", "In review",
+                                                     "Fixing PR comments", "Done"]
+    assert [s["id"] for s in fl[1]["stages"]] == ["running", "done"]
+
+
+def test_flow_match_and_fallback(env):
+    env.settings["flows"] = FLOWS
+    fl, errs = env.ag.flows()
+    assert errs == [] and [f["id"] for f in fl] == ["web", "rev", "default"]
+    m = lambda k: env.ag.match_flow(k, fl)["id"]
+    assert m("WEB-1") == "web" and m("RX-9") == "rev" and m("ZZ-1") == "default" and m("#610") == "default"
+    assert m("web-1") == "default"  # case-sensitive patterns
+
+
+def test_flows_from_json_or_yaml_text(env):
+    env.settings["flows"] = json.dumps(FLOWS)
+    assert [f["id"] for f in env.ag.flows()[0]] == ["web", "rev", "default"]
+    env.settings["flows"] = "- id: ops\n  match: ['OPS-*']\n  stages: [triage, fixing, done]\n"
+    fl, errs = env.ag.flows()
+    assert errs == [] and fl[0]["id"] == "ops" and [s["id"] for s in fl[0]["stages"]] == ["triage", "fixing", "done"]
+    assert fl[0]["start"] == "triage"  # no 'start': running agents with no signal sit in the first step
+
+
+def test_bad_flows_are_reported_not_fatal(env):
+    env.settings["flows"] = [{"id": "Bad Id", "stages": ["a"]}, {"id": "ok", "match": ["*"], "stages": [
+        {"id": "a", "hints": ["(["]}, {"id": "a"}, {"id": "b"}]}, "junk"]
+    fl, errs = env.ag.flows()
+    assert [f["id"] for f in fl] == ["ok", "default"] and [s["id"] for s in fl[0]["stages"]] == ["a", "b"]
+    assert len(errs) == 4
+    env.settings["flows"] = [{"id": "x", "stages": []}]
+    assert [f["id"] for f in env.ag.flows()[0]] == ["code", "default"]  # nothing usable: shipped default
+    env.settings["flows"] = "{{{ not: [valid"
+    fl, errs = env.ag.flows()
+    assert [f["id"] for f in fl] == ["code", "default"] and errs
+
+
+def test_agents_grouped_into_flows(env):
+    env.settings["flows"] = FLOWS
+    write_deleg(env.live, "deleg_a", [{"goal": "Build WEB-1", "idle": 1, "events": [(1, "tool", "-> terminal(ls)")]},
+                                      {"goal": "Review RV-2", "idle": 1, "events": [(1, "tool", "-> terminal(ls)")]},
+                                      {"goal": "Something else", "idle": 1, "events": [(1, "tool", "-> terminal(ls)")]}])
+    d = run(env)
+    k = by_key(d)
+    assert (k["WEB-1"]["flow"], k["RV-2"]["flow"], k["Something else"]["flow"]) == ("web", "rev", "default")
+    assert k["RV-2"]["stage"] == "reading" and k["WEB-1"]["stage"] == "queued" and k["Something else"]["stage"] == "running"
+    assert [f["id"] for f in d["flows"]] == ["web", "rev", "default"] and "_hints" not in json.dumps(d)
+
+
+def test_timeline_marks_steps(env):
+    env.settings["flows"] = FLOWS
+    write_deleg(env.live, "deleg_a", [{"goal": "Build WEB-1", "idle": 1, "events": [(3, "tool", "-> terminal(python mutate.py)")]}])
+    a = by_key(run(env))["WEB-1"]
+    assert [(t["id"], t["state"]) for t in a["timeline"]] == [("queued", "done"), ("coding", "done"), ("self_review", "current"),
+                                                              ("ci", "todo"), ("done", "todo")]
+
+
+# ---------------------------------------------------------------- hints
+
+
+def test_hint_engine_newest_step_and_since(env):
+    env.settings["flows"] = FLOWS
+    write_deleg(env.live, "deleg_a", [{"goal": "Build WEB-1", "idle": 1, "events": [
+        (40, "tool", "-> terminal(npm test)"), (30, "tool", "-> terminal(python mutate.py)"),
+        (25, "tool", "-> terminal(killmatrix run)"), (20, "tool", "-> terminal(gh pr checks 12)"),
+        (10, "tool", "-> terminal(ls)")]}])
+    a = by_key(run(env))["WEB-1"]
+    assert a["stage"] == "ci" and a["stage_source"] == "hint" and a["stage_min"] == 20
+    fl = env.ag.flows()[0][0]
+    ev = [{"role": "tool", "text": "python mutate.py", "at": NOW - timedelta(minutes=9)},
+          {"role": "tool", "text": "killmatrix", "at": NOW - timedelta(minutes=5)}]
+    assert env.ag.hint_stage(ev, fl) == ("self_review", NOW - timedelta(minutes=9))  # a run of the same step keeps its start
+    assert env.ag.hint_stage([{"role": "tool", "text": "ls", "at": NOW}], fl) == (None, None)
+
+
+def test_finished_agent_lands_in_last_step(env):
+    env.settings["flows"] = FLOWS
+    write_deleg(env.live, "deleg_a", [{"goal": "Build WEB-1", "status": "completed", "idle": 5,
+                                       "events": [(6, "tool", "-> terminal(gh pr checks 1)")]}], completed=NOW - timedelta(minutes=5))
+    a = by_key(run(env))["WEB-1"]
+    assert a["stage"] == "done" and a["timeline"][-1]["state"] == "current"
+
+
+# ---------------------------------------------------------------- stale vs long waits
+
+
+@pytest.mark.parametrize("cmd,secs", [
+    ("terminal(sleep 595 + 2 commands)", 595), ("terminal(timeout 2400 claude -p x)", 2400),
+    ("process_manage(wait proc_2458c315a83 1800s)", 1800), ("process_manage(wait proc_abc)", None),
+    ("terminal(gh run watch 123)", None), ("terminal(gh pr checks 5 --watch)", None)])
+def test_long_wait_detection(env, cmd, secs):
+    assert env.ag.long_wait(cmd) == (True, secs)
+
+
+def test_not_long_waits(env):
+    for cmd in ("terminal(ls)", "terminal(gh pr checks 5)", "process_manage(poll proc_1)"):
+        assert env.ag.long_wait(cmd) == (False, None)
+
+
+def test_stale_threshold_and_long_wait_exemption(env):
+    st = env.ag.is_stale
+    assert st(14 * 60, 15, "terminal(ls)", True) == (False, False)
+    assert st(15 * 60, 15, "terminal(ls)", True) == (True, False)
+    assert st(20 * 60, 15, "terminal(sleep 595)", True) == (False, True)  # inside sleep + threshold
+    assert st(26 * 60, 15, "terminal(sleep 595)", True) == (True, True)  # overran its own sleep by 15 min
+    assert st(69 * 60, 15, "terminal(gh run watch 1)", True) == (False, True)  # unbounded wait never stale
+    assert st(20 * 60, 15, "terminal(sleep 595)", False) == (True, False)  # the sleep returned: quiet since then = stale
+
+
+def test_stale_and_waiting_in_board(env):
+    env.settings["agent_stale_minutes"] = 10
+    write_deleg(env.live, "deleg_a", [
+        {"goal": "Build ABC-1", "idle": 12, "events": [(12, "tool", "-> terminal(npm test)")]},
+        {"goal": "Build ABC-2", "idle": 12, "events": [(12, "tool", "-> terminal(sleep 595 + 1 command)")]},
+        {"goal": "Build ABC-3", "idle": 12, "events": [(13, "tool", "-> terminal(gh pr checks 3 --watch)")]}])
+    d = run(env)
+    k = by_key(d)
+    assert k["ABC-1"]["stale"] and not k["ABC-2"]["stale"] and k["ABC-2"]["waiting"]
+    assert k["ABC-3"]["ci"] and not k["ABC-3"]["stale"]
+    assert d["need_look"] == 1 and d["stale_minutes"] == 10
+
+
+# ---------------------------------------------------------------- finished window
+
+
+def test_finished_window(env):
+    write_deleg(env.live, "deleg_old", [{"goal": "Build ABC-1", "status": "completed", "idle": 13 * 60}], completed=NOW - timedelta(hours=13))
+    write_deleg(env.live, "deleg_new", [{"goal": "Build ABC-2", "status": "completed", "idle": 11 * 60}], completed=NOW - timedelta(hours=11))
+    write_deleg(env.live, "deleg_lost", [{"goal": "Build ABC-3", "idle": 13 * 60, "events": [(13 * 60, "tool", "-> terminal(ls)")]}],
+                started=NOW - timedelta(hours=14))
+    assert set(by_key(run(env))) == {"ABC-2"}  # 12h default; a 'running' run silent past the window is lost
+    env.settings["agent_finished_hours"] = 0
+    assert set(by_key(run(env))) == set()
+    env.settings["agent_finished_hours"] = 24
+    assert set(by_key(run(env))) == {"ABC-1", "ABC-2", "ABC-3"}
+
+
+def test_settings_clamped_and_defaults(env):
+    ag = env.ag
+    assert (ag.stale_minutes(), ag.finished_hours(), ag.poll_seconds(), ag.agents_enabled(), ag.badges_enabled()) == (15, 12, 15, True, True)
+    env.settings.update({"agent_poll_seconds": 1, "agent_stale_minutes": "x", "agents_tab": "off", "agent_badges": False})
+    assert (ag.poll_seconds(), ag.stale_minutes(), ag.agents_enabled(), ag.badges_enabled()) == (5, 15, False, False)
+
+
+# ---------------------------------------------------------------- self-reported stages
+
+
+def test_report_maps_to_calling_subagent(env, registry):
+    write_deleg(env.live, "deleg_a", [{"goal": "Build ABC-1 the thing", "idle": 1, "events": [(1, "tool", "-> terminal(ls)")]}])
+    registry["sa-0-abcd"] = {"delegation_id": "deleg_a", "goal": "Build ABC-1 the thing"}
+    out = env.ag.report_stage("self_review", note="diff looks fine", task_id="sa-0-abcd")
+    assert out["mapped_to"] == "deleg_a:0" and out["key"] == "ABC-1" and "warning" not in out
+    a = by_key(run(env))["ABC-1"]
+    assert (a["stage"], a["stage_source"], a["note"]) == ("self_review", "reported", "diff looks fine")
+
+
+def test_report_picks_task_by_goal_in_multi_task_batch(env, registry):
+    write_deleg(env.live, "deleg_a", [{"goal": "Build ABC-1", "idle": 1}, {"goal": "Build ABC-2", "idle": 1}])
+    registry["custom-id"] = {"delegation_id": "deleg_a", "goal": "Build  ABC-2"}
+    assert env.ag.report_stage("ci", task_id="custom-id")["mapped_to"] == "deleg_a:1"
+    registry["sa-1-ffff"] = {"delegation_id": "deleg_a", "goal": "something the manifest doesn't have"}
+    assert env.ag.resolve_task("sa-1-ffff")["index"] == 1  # falls back to the subagent id's index
+    assert env.ag.resolve_task("unknown") is None and env.ag.resolve_task(None) is None
+
+
+def test_report_priority_over_hints(env, registry):
+    write_deleg(env.live, "deleg_a", [{"goal": "Build ABC-1", "idle": 1, "events": [(2, "tool", "-> terminal(gh pr checks 9)")]}])
+    assert by_key(run(env))["ABC-1"]["stage"] == "ci"  # hint
+    registry["sa-0-x"] = {"delegation_id": "deleg_a", "goal": "Build ABC-1"}
+    env.ag.report_stage("in_review", task_id="sa-0-x")
+    assert by_key(run(env))["ABC-1"]["stage"] == "in_review"
+
+
+def test_report_by_key_without_subagent(env):
+    write_deleg(env.live, "deleg_a", [{"goal": "Build ABC-1", "idle": 1}], started=NOW - timedelta(minutes=30))
+    out = env.ag.report_stage("fixing", key="ABC-1")
+    assert out["mapped_to"] == "key ABC-1"
+    assert by_key(run(env))["ABC-1"]["stage"] == "fixing"
+    d = json.loads((env.core.data_dir() / "stages.json").read_text())
+    d["by_key"]["ABC-1"]["ts"] = (NOW - timedelta(hours=2)).timestamp()  # report older than this run: ignored
+    (env.core.data_dir() / "stages.json").write_text(json.dumps(d))
+    assert by_key(run(env))["ABC-1"]["stage_source"] == "default"
+
+
+def test_report_validation(env):
+    with pytest.raises(env.core.WorkboardError):
+        env.ag.report_stage("Not A Step", key="ABC-1")
+    with pytest.raises(env.core.WorkboardError):
+        env.ag.report_stage("coding")  # no subagent, no key
+    assert "warning" in env.ag.report_stage("bogus", key="ABC-1")
+
+
+def test_unknown_reported_stage_falls_back(env):
+    write_deleg(env.live, "deleg_a", [{"goal": "Build ABC-1", "idle": 1}], started=NOW - timedelta(minutes=5))
+    env.ag.report_stage("bogus", key="ABC-1")
+    assert by_key(run(env))["ABC-1"]["stage"] == "coding"
+
+
+def test_stage_store_owner_only_and_locked(env, monkeypatch):
+    seen = []
+    real = env.core._file_lock
+
+    def spy():
+        seen.append(1)
+        return real()
+    monkeypatch.setattr(env.core, "_file_lock", spy)
+    env.ag.report_stage("coding", key="ABC-1")
+    p = env.core.data_dir() / "stages.json"
+    assert seen and stat.S_IMODE(p.stat().st_mode) == 0o600 and stat.S_IMODE(p.parent.stat().st_mode) == 0o700
+
+
+def test_stage_since_kept_while_step_unchanged(env):
+    env.ag.report_stage("coding", key="ABC-1")
+    first = env.ag.load_stages()["by_key"]["ABC-1"]["since"]
+    env.ag.report_stage("coding", key="ABC-1", note="still")
+    assert env.ag.load_stages()["by_key"]["ABC-1"]["since"] == first
+
+
+def test_old_stage_reports_expire(env):
+    env.ag.report_stage("coding", key="ABC-1")
+    p = env.core.data_dir() / "stages.json"
+    d = json.loads(p.read_text())
+    d["by_key"]["ABC-1"]["ts"] = 0
+    p.write_text(json.dumps(d))
+    assert env.ag.load_stages()["by_key"] == {}
+
+
+# ---------------------------------------------------------------- tool + routes
+
+
+@pytest.fixture
+def tools(env):
+    pkg = types.ModuleType("wb_pkg2")
+    pkg.__path__ = [str(ROOT)]
+    sys.modules["wb_pkg2"] = pkg
+    sys.modules["wb_pkg2.workboard_core"] = env.core
+    sys.modules["wb_pkg2.workboard_agents"] = env.ag
+    spec = importlib.util.spec_from_file_location("wb_pkg2.tools", ROOT / "__init__.py")
+    mod = importlib.util.module_from_spec(spec)
+    mod.__package__ = "wb_pkg2"
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_agent_stage_tool_registered_without_jira(tools, env, monkeypatch):
+    for k in ("JIRA_API_TOKEN", "JIRA_BASE_URL", "JIRA_EMAIL"):
+        monkeypatch.delenv(k, raising=False)
+    seen = {}
+
+    class Ctx:
+        def register_tool(self, **kw):
+            seen[kw["name"]] = kw
+    tools.register(Ctx())
+    assert set(seen) == {"workboard_board", "workboard_note", "agent_stage"}
+    assert seen["agent_stage"]["check_fn"]() is True and seen["workboard_board"]["check_fn"]() is False
+    env.settings["agents_tab"] = False
+    assert seen["agent_stage"]["check_fn"]() is False
+    assert seen["agent_stage"]["schema"]["parameters"]["required"] == ["stage"]
+
+
+def test_agent_stage_tool_passes_task_id(tools, env, registry):
+    write_deleg(env.live, "deleg_a", [{"goal": "Build ABC-1", "idle": 1}])
+    registry["sa-0-q"] = {"delegation_id": "deleg_a", "goal": "Build ABC-1"}
+    h = tools._wrap(tools._stage, wants_task=True)
+    out = json.loads(h({"stage": "ci"}, task_id="sa-0-q", session_id="s", user_task="u"))
+    assert out["ok"] and out["mapped_to"] == "deleg_a:0"
+    assert json.loads(h({"stage": "ci"}))["ok"] is False  # top-level call without key: readable error
+    assert json.loads(h({"stage": "not a step"}, task_id="sa-0-q"))["ok"] is False
+
+
+def test_agents_route_is_read_only(env):
+    fastapi = pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    sys.modules["workboard_core"] = env.core
+    sys.modules["workboard_agents"] = env.ag
+    spec = importlib.util.spec_from_file_location("wb_api2", ROOT / "dashboard" / "plugin_api.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    write_deleg(env.live, "deleg_a", [{"goal": "Build ABC-1", "idle": 1, "events": [(1, "tool", "-> terminal(ls)")]}])
+    app = fastapi.FastAPI()
+    app.include_router(m.router)
+    c = TestClient(app)
+    d = c.get("/agents").json()
+    assert d["running"] == 1 and d["agents"][0]["key"] == "ABC-1" and d["poll_seconds"] == 15
+    writes = sorted((r.path, sorted(r.methods)) for r in m.router.routes if set(r.methods) - {"GET", "HEAD"})
+    assert writes == [("/note/{key}", ["DELETE"])]  # nothing can stop, steer or edit an agent
+
+
+def test_status_reports_agents_flag(env):
+    assert env.core.status()["agents"] is True
+    env.settings["agents_tab"] = "false"
+    assert env.core.status()["agents"] is False
+
+
+def test_versions_agree_everywhere():
+    import re
+    import yaml
+    v = yaml.safe_load((ROOT / "plugin.yaml").read_text())["version"]
+    assert json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"] == v
+    assert "agent_stage" in yaml.safe_load((ROOT / "plugin.yaml").read_text())["provides_tools"]
+    assert re.search(r"const VERSION = '([^']+)'", (ROOT / "desktop" / "plugin.js").read_text()).group(1) == v

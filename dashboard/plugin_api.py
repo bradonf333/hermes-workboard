@@ -14,6 +14,7 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 import workboard_core as core  # noqa: E402
+import workboard_agents as agents  # noqa: E402
 
 router = APIRouter()
 
@@ -58,6 +59,13 @@ def asana():
 @router.get("/asana/{gid}")
 def asana_task(gid: str):
     return _run(core.asana_task, gid)
+
+
+@router.get("/agents")
+def agent_board():
+    """Read-only: running + recently finished delegated agents. There are deliberately no routes that
+    stop or steer an agent; that stays in the chat that started it."""
+    return agents.agents()
 
 
 @router.delete("/note/{key}")

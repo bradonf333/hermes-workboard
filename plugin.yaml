@@ -1,6 +1,6 @@
 name: workboard
 label: Workboard
-version: 0.1.0
+version: 0.2.0
 author: Bradon Fredrickson
 homepage: https://github.com/bradonf333/hermes-workboard
 license: MIT
@@ -8,7 +8,8 @@ description: >
   Your Jira board inside Hermes Desktop: the board's own columns, your tickets in
   its open sprints, recent Done, plus your Asana tasks. A Focus view shows what's
   in flight and what just moved, and the agent can leave a note on a ticket after
-  working on it. Read-only against Jira and Asana.
+  working on it. An Agents tab shows what your delegated Hermes agents are doing,
+  step by step, in flows you define. Read-only against Jira and Asana.
 config_schema:
   jira_base_url:
     type: str
@@ -45,7 +46,45 @@ config_schema:
     env: ASANA_ACCESS_TOKEN
     label: Asana personal access token
     description: Optional. Asana → Settings → Apps → Developer apps. Shows your open Asana tasks under the board.
+  agents_tab:
+    type: bool
+    default: true
+    label: Agents tab
+    description: Show what Hermes's delegated agents are doing, as cards in your flow's steps. Read-only.
+  agent_badges:
+    type: bool
+    default: true
+    label: Agent badges on the board
+    description: A Jira card whose key matches a running (or just finished) agent shows its current step.
+  flows:
+    type: list
+    default: []
+    label: Flows
+    description: >
+      Your agents' workflows as JSON: [{"id", "label", "match": ["ABC-*"], "stages": [{"id", "label", "hints": ["regex"]}]}].
+      Empty = the built-in Code flow. Agents that match no flow use a Running / Done flow. See the README.
+  agent_stale_minutes:
+    type: int
+    default: 15
+    label: Flag an agent after (minutes idle)
+    description: No transcript activity for this long marks it "stuck?". Known long waits (sleep, process wait, gh run watch) don't count.
+  agent_finished_hours:
+    type: int
+    default: 12
+    label: Keep finished agents for (hours)
+    description: Finished agents stay in the Done column (and as "agent finished" badges) this long.
+  agent_poll_seconds:
+    type: int
+    default: 15
+    label: Agents refresh (seconds)
+    description: How often the page re-reads agent transcripts while the Agents tab or the board is on screen.
+  agent_key_regex:
+    type: str
+    default: '[A-Z][A-Z0-9]+-\d+'
+    label: Card key pattern
+    description: Regex that finds a ticket key in an agent's task. No match = "#<PR number>" or a short title.
 provides_tools:
   - workboard_board
   - workboard_note
+  - agent_stage
 provides_hooks: []

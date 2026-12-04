@@ -14,6 +14,16 @@ const dom = new JSDOM('<!doctype html><div id="root" style="height:800px"></div>
 Object.assign(globalThis, { window: dom.window, document: dom.window.document,
   HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, getComputedStyle: dom.window.getComputedStyle,
   IS_REACT_ACT_ENVIRONMENT: true })
+// Capture intervals so polling can be driven (and checked) without waiting.
+const timers = new Map()
+let timerId = 0
+globalThis.setInterval = (fn, ms) => { timers.set(++timerId, { fn, ms }); return timerId }
+globalThis.clearInterval = id => { timers.delete(id) }
+dom.window.setInterval = globalThis.setInterval
+dom.window.clearInterval = globalThis.clearInterval
+let hidden = false
+Object.defineProperty(dom.window.document, 'visibilityState', { configurable: true, get: () => (hidden ? 'hidden' : 'visible') })
+const agentTimers = () => [...timers.values()].filter(t => t.ms === 15000)
 const React = req('react')
 const { createRoot } = req('react-dom/client')
 const { act } = React
@@ -36,12 +46,36 @@ const plugin = (await import(pathToFileURL(join(tmp, 'plugin.mjs')).href)).defau
 
 // ---- fake backend
 const iso = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString()
-const state = { jira: false, asana: true }
+const state = { jira: false, asana: true, agents: true, badges: true, agentsFail: false, noAgents: false, version: '0.2.0' }
+const steps = ids => ids.map(([id, label]) => ({ id, label }))
+const CODE = steps([['queued', 'Queued'], ['coding', 'Coding'], ['self_review', 'Self review'], ['ci', 'Waiting on CI'], ['in_review', 'In review'], ['fixing', 'Fixing PR comments'], ['done', 'Done']])
+const timeline = (flowSteps, cur) => flowSteps.map((s, i) => ({ ...s, state: i < flowSteps.findIndex(x => x.id === cur) ? 'done' : s.id === cur ? 'current' : 'todo' }))
+const agent = (id, key, stage, extra = {}) => {
+  const fl = extra.flow === 'rev' ? REV : CODE
+  return { id, key, title: `${key} work`, goal: `Build ${key}: the full goal text`, status: 'running', finished: false, failed: false, flow: extra.flow || 'code', flow_label: extra.flow === 'rev' ? 'Reviews' : 'Code',
+    stage, stage_label: fl.find(s => s.id === stage).label, stage_source: 'reported', note: '', started: iso(90), last_activity: iso(1), running_min: 90, stage_min: 28, idle_min: 1,
+    stale: false, waiting: false, ci: false, pr: null, last_action: 'terminal(npm test)',
+    actions: [{ at: '2026-12-04T12:58:00', text: 'terminal(npm test)' }, { at: '2026-12-04T12:50:00', text: 'read_file(src/a.ts)' }], timeline: timeline(fl, stage), ...extra }
+}
+const REV = steps([['reading', 'Reading'], ['testing', 'Testing'], ['done', 'Done']])
+const agentsData = () => ({
+  enabled: true, badges: state.badges, poll_seconds: 15, stale_minutes: 15, finished_hours: 12, flow_errors: [], errors: [],
+  flows: [{ id: 'code', label: 'Code', match: ['*'], stages: CODE.map(s => (s.id === 'ci' ? { ...s, hints: ['gh pr checks'] } : s)) }, { id: 'rev', label: 'Reviews', match: ['RV-*'], stages: REV }, { id: 'default', label: 'Other agents', match: ['*'], stages: steps([['running', 'Running'], ['done', 'Done']]) }],
+  agents: state.noAgents ? [] : [
+    agent('d6:0', 'ABC-2', 'done', { finished: true, status: 'completed' }), // an earlier run on the same ticket
+    agent('d1:0', 'ABC-2', 'coding', { ci: false }),
+    agent('d2:0', 'ABC-3', 'self_review', { stale: true, idle_min: 69, stage_min: 45, pr: '#620', stage_source: 'hint' }),
+    agent('d3:0', 'ABC-5', 'done', { finished: true, status: 'completed', pr: '#616' }),
+    agent('d4:0', 'RV-1', 'reading', { flow: 'rev' }),
+    agent('d5:0', 'ABC-9', 'ci', { ci: true, pr: '#619', waiting: true })
+  ],
+  running: state.noAgents ? 0 : 4, need_look: state.noAgents ? 0 : 1
+})
 const card = (key, title, column, extra = {}) => ({ key, title, column, status: column, type: 'Story', priority: 'Major', points: 3, epic: 'Platform — core', sprint: 'S24', done: column === 'Done', url: `https://j/browse/${key}`, ...extra })
 const board = {
   board: { id: 38, name: 'Team Board' }, columns: ['To Do', 'In Progress', 'Code Review', 'QA', 'Done'], done_days: 7, only_mine: true, fetched_at: iso(0),
-  cards: [card('SJT-1', 'Plan the thing', 'To Do'), card('SJT-3', 'Review the thing', 'Code Review'), card('SJT-2', 'Build the thing', 'In Progress', { note: { text: 'built, PR #212 open', by: 'Hermes', at: iso(5) } }), card('SJT-4', 'Bug in QA', 'QA', { type: 'Bug' }), card('SJT-5', 'Shipped thing', 'Done'),
-    ...Array.from({ length: 12 }, (_, i) => card(`SJT-${100 + i}`, `QA item ${i}`, 'QA'))]
+  cards: [card('ABC-1', 'Plan the thing', 'To Do'), card('ABC-3', 'Review the thing', 'Code Review'), card('ABC-2', 'Build the thing', 'In Progress', { note: { text: 'built, PR #212 open', by: 'Hermes', at: iso(5) } }), card('ABC-4', 'Bug in QA', 'QA', { type: 'Bug' }), card('ABC-5', 'Shipped thing', 'Done'),
+    ...Array.from({ length: 12 }, (_, i) => card(`ABC-${100 + i}`, `QA item ${i}`, 'QA'))]
 }
 const calls = []
 const storage = new Map()
@@ -53,12 +87,13 @@ const ctx = {
     const method = opts.method || 'GET'
     calls.push([method, path])
     const p = path.split('?')[0]
-    if (p === '/status') return { jira: state.jira, asana: state.asana, version: '0.1.0' }
+    if (p === '/status') return { jira: state.jira, asana: state.asana, agents: state.agents, version: state.version }
+    if (p === '/agents') { if (state.agentsFail) throw new Error('{"detail":"transcripts unreadable"}'); return agentsData() }
     if (p === '/board') return board
-    if (p === '/activity') return { events: [{ key: 'SJT-3', title: 'Review the thing', kind: 'move', by: 'Bradon', column: 'Code Review', to: 'Code Review', at: iso(30) },
-      { key: 'SJT-2', title: 'Build the thing', kind: 'note', by: 'Hermes', text: 'built, PR #212 open', at: iso(5) }] }
+    if (p === '/activity') return { events: [{ key: 'ABC-3', title: 'Review the thing', kind: 'move', by: 'Bradon', column: 'Code Review', to: 'Code Review', at: iso(30) },
+      { key: 'ABC-2', title: 'Build the thing', kind: 'note', by: 'Hermes', text: 'built, PR #212 open', at: iso(5) }] }
     if (p === '/asana') return { configured: state.asana, tasks: [{ gid: '11', title: 'Asana task', project: 'Proj', due: '2000-01-01', overdue: true, url: 'https://a/11' }] }
-    if (p.startsWith('/ticket/')) return { key: 'SJT-2', title: 'Build the thing', status: 'In Progress', description: 'Desc here', comments: [{ author: 'Dom', at: iso(60), body: 'lgtm' }], subtasks: [], note: { text: 'built, PR #212 open', by: 'Hermes', at: iso(5) }, url: 'https://j/browse/SJT-2' }
+    if (p.startsWith('/ticket/')) return { key: 'ABC-2', title: 'Build the thing', status: 'In Progress', description: 'Desc here', comments: [{ author: 'Sam', at: iso(60), body: 'lgtm' }], subtasks: [], note: { text: 'built, PR #212 open', by: 'Hermes', at: iso(5) }, url: 'https://j/browse/ABC-2' }
     if (p.startsWith('/asana/')) return { gid: '11', title: 'Asana task', description: 'asana desc', comments: [], url: 'https://a/11' }
     if (p.startsWith('/note/') && method === 'DELETE') return { cleared: true }
     throw new Error(`unexpected ${method} ${path}`)
@@ -89,6 +124,11 @@ const root = createRoot(document.getElementById('root'))
 await act(async () => root.render(page.render()))
 await flush()
 check(text().includes('Connect Jira'), 'no Jira -> setup screen')
+check(storage.get('seenVersion') === '0.2.0', 'fresh install: What\'s new marked as seen')
+await click(byText('button', 'Show agents'))
+check(document.querySelector('[data-agents-view]') && document.querySelectorAll('[data-stage]').length === 7, 'Agents tab works without Jira')
+await click(document.querySelector('[data-tab="board"]'))
+check(text().includes('Connect Jira'), 'back to setup from the Board tab')
 await click(byText('button', 'Open plugin settings'))
 check(notes.some(n => n[0] === 'nav' && n[1].includes('plugin=workboard')), 'setup opens plugin settings')
 
@@ -96,20 +136,49 @@ state.jira = true
 await click(byText('button', 'Check again'))
 check(text().includes('Team Board') && text().includes('17 tickets'), 'header shows board + count')
 check(document.querySelectorAll('[data-column]').length === 5, 'Board view: one column per board column')
-check(cardsIn('To Do').join() === 'SJT-1' && cardsIn('Code Review').join() === 'SJT-3' && cardsIn('QA').length === 13, 'cards land in their columns')
+check(cardsIn('To Do').join() === 'ABC-1' && cardsIn('Code Review').join() === 'ABC-3' && cardsIn('QA').length === 13, 'cards land in their columns')
 check(text().includes('last 7 days'), 'Done column says how far back it goes')
-check(document.querySelector('[data-note="SJT-2"]')?.textContent.includes('built, PR #212 open'), 'agent note shows on the card')
+check(document.querySelector('[data-note="ABC-2"]')?.textContent.includes('built, PR #212 open'), 'agent note shows on the card')
 check(document.querySelector('[data-asana="11"]') && text().includes('ASANA'), 'Asana tasks shown under the board')
-check(storage.get('view') === undefined, 'Board is the default view')
+check(storage.get('view') === 'board', 'Board view remembered')
+
+// agent badges (mockup E) + header
+const badge = k => document.querySelector(`[data-card="${k}"] [data-agent-badge]`)
+check(badge('ABC-2')?.textContent === '🤖 Coding · 28m', `running agent badge on its card, over an older finished run (${badge('ABC-2')?.textContent})`)
+check(badge('ABC-3')?.textContent.includes('idle 1h 9m') && badge('ABC-3').getAttribute('data-tone') === 'bad', 'stale agent badge is red with idle time')
+check(badge('ABC-2')?.getAttribute('data-tone') === 'run' && badge('ABC-5')?.getAttribute('data-tone') === 'ok', 'badge tones: running / finished')
+check(badge('ABC-5')?.textContent === '🤖 agent finished · PR #616', 'finished agent badge')
+check(!badge('ABC-1') && !badge('ABC-4'), 'no badge without a matching agent')
+check(text().includes('4 agents running · 1 needs a look'), 'header: N agents running · M need a look')
+check(!document.querySelector('[data-whats-new]'), "no What's new banner after a fresh install")
+check(agentTimers().length === 1, 'Board view polls agents (badges)')
+calls.length = 0
+await act(async () => agentTimers()[0].fn())
+await flush()
+check(calls.some(c => c[1] === '/agents'), 'agent poll tick re-reads /agents')
+hidden = true
+await act(async () => document.dispatchEvent(new window.Event('visibilitychange')))
+check(agentTimers().length === 0, 'hidden window: polling stops')
+hidden = false
+await act(async () => document.dispatchEvent(new window.Event('visibilitychange')))
+await flush()
+check(agentTimers().length === 1, 'visible again: polling resumes')
+await click(badge('ABC-3'))
+check(document.querySelector('[data-agent-drawer="d2:0"]') && !document.querySelector('[data-drawer]'), 'badge click opens the agent drawer (not the ticket)')
+check(text().includes('no activity 1h 9m') && text().includes('step guessed from tool calls'), 'agent drawer: stale + source chips')
+await act(async () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' })))
+await flush()
+check(!document.querySelector('[data-agent-drawer]'), 'Esc closes the agent drawer')
 
 // Focus tab
 await click(document.querySelector('[data-tab="focus"]'))
 check(storage.get('view') === 'focus', 'Focus choice remembered')
+check(agentTimers().length === 0, 'Focus view: no agent polling')
 const now = [...document.querySelectorAll('[data-now] [data-card]')].map(e => e.getAttribute('data-card'))
-check(now.join() === 'SJT-2,SJT-3', 'Focus "Now" = In Progress + Code Review')
+check(now.join() === 'ABC-2,ABC-3', 'Focus "Now" = In Progress + Code Review')
 check(document.querySelector('[data-activity]')?.textContent.includes('Hermes: built, PR #212 open') && text().includes('→ Code Review · Bradon'), 'activity feed shows notes + moves')
 check(document.querySelectorAll('[data-column]').length === 3 && cardsIn('QA').length === 8 && text().includes('+5 more'), 'Focus: compact To Do / QA / Done with "+N more"')
-const glow = document.querySelector('[data-now] [data-card="SJT-3"]').style.boxShadow
+const glow = document.querySelector('[data-now] [data-card="ABC-3"]').style.boxShadow
 check(glow && glow !== 'none', 'recently moved card glows')
 
 // back to Board
@@ -118,16 +187,16 @@ check(document.querySelectorAll('[data-column]').length === 5 && storage.get('vi
 
 // search
 await type(document.querySelector('input'), 'review')
-check(cardsIn('Code Review').join() === 'SJT-3' && cardsIn('To Do').length === 0, 'search filters cards')
+check(cardsIn('Code Review').join() === 'ABC-3' && cardsIn('To Do').length === 0, 'search filters cards')
 await type(document.querySelector('input'), '')
 
 // drawer
-await click(document.querySelector('[data-card="SJT-2"]'))
+await click(document.querySelector('[data-card="ABC-2"]'))
 check(document.querySelector('[data-drawer]') && text().includes('Desc here') && text().includes('lgtm'), 'drawer loads ticket detail + comments')
 await click(byText('button', 'clear'))
-check(calls.some(c => c[0] === 'DELETE' && c[1] === '/note/SJT-2') && !document.querySelector('[data-drawer-note]'), 'clearing the note calls the API')
+check(calls.some(c => c[0] === 'DELETE' && c[1] === '/note/ABC-2') && !document.querySelector('[data-drawer-note]'), 'clearing the note calls the API')
 await click(byText('button', 'Open in Jira ↗'))
-check(calls.some(c => c[0] === 'open' && c[1] === 'https://j/browse/SJT-2'), 'Open in Jira opens the ticket')
+check(calls.some(c => c[0] === 'open' && c[1] === 'https://j/browse/ABC-2'), 'Open in Jira opens the ticket')
 await act(async () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' })))
 await flush()
 check(!document.querySelector('[data-drawer]'), 'Esc closes the drawer')
@@ -143,6 +212,73 @@ check(calls.some(c => c[1] === '/board?refresh=1'), 'Refresh bypasses the cache'
 // asana collapse remembered
 await click([...document.querySelectorAll('[data-asana-section] div')].find(d => d.textContent.startsWith('Asana')))
 check(!document.querySelector('[data-asana="11"]') && storage.get('asanaOpen') === false, 'Asana section collapses (remembered)')
+
+// ---- Agents tab (mockup D)
+await click(document.querySelector('[data-tab="agents"]'))
+check(storage.get('view') === 'agents' && agentTimers().length === 1, 'Agents tab remembered + polling')
+check([...document.querySelectorAll('[data-flow-tab]')].map(e => e.textContent).join('|') === 'Code5|Reviews1', 'flow tabs with counts (empty fallback hidden)')
+check([...document.querySelectorAll('[data-stage]')].map(e => e.getAttribute('data-stage')).join() === 'queued,coding,self_review,ci,in_review,fixing,done', 'columns = the flow\'s steps')
+const inStage = st => [...document.querySelectorAll(`[data-stage="${st}"] [data-agent]`)].map(e => e.getAttribute('data-agent'))
+check(inStage('coding').join() === 'd1:0' && inStage('self_review').join() === 'd2:0' && inStage('done').join() === 'd6:0,d3:0' && inStage('ci').join() === 'd5:0', 'agents land in their step')
+const card2 = document.querySelector('[data-agent="d2:0"]')
+check(card2.style.borderLeft.includes('229, 83, 75') || card2.style.borderLeft.includes('e5534b'), 'stale agent: red left edge')
+check(card2.querySelector('[data-dot="stale"]') && document.querySelector('[data-agent="d1:0"] [data-dot="active"]'), 'red dot when stale, green when active')
+check(card2.textContent.includes('stuck? 1h 9m idle') && card2.textContent.includes('PR #620'), 'stale chip + PR chip')
+check(document.querySelector('[data-agent="d5:0"]').textContent.includes('CI running'), 'CI running chip')
+check(document.querySelector('[data-agent="d1:0"] [data-last]')?.textContent === '› terminal(npm test)', 'last action in monospace line')
+check(document.querySelector('[data-agent="d3:0"]').textContent.includes('✓ done'), 'finished agent marked done')
+await click(document.querySelector('[data-agent="d1:0"]'))
+const dr = document.querySelector('[data-agent-drawer="d1:0"]')
+check(dr && dr.textContent.includes('Build ABC-2: the full goal text') && dr.textContent.includes('Code flow') && dr.textContent.includes('running 1h 30m'), 'drawer: goal + flow + running time')
+check([...dr.querySelectorAll('[data-step]')].map(e => e.getAttribute('data-state')).join() === 'done,current,todo,todo,todo,todo,todo' && dr.querySelector('[data-state="current"]').textContent.includes('Coding · 28m'), 'drawer timeline: current step + time')
+check([...dr.querySelectorAll('[data-action]')].map(e => e.textContent).join('|') === '12:58terminal(npm test)|12:50read_file(src/a.ts)', 'drawer: recent actions newest first')
+check(dr.querySelector('[data-readonly-note]')?.textContent === 'Read-only. To steer or stop this agent, go back to the chat that started it.', 'drawer says it is read-only')
+check(![...dr.querySelectorAll('button')].some(b => /stop|cancel|steer|kill/i.test(b.textContent)), 'drawer has no stop/steer controls')
+await act(async () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' })))
+await flush()
+await click(document.querySelector('[data-flow-tab="rev"]'))
+check(storage.get('agentFlow') === 'rev' && [...document.querySelectorAll('[data-stage]')].map(e => e.getAttribute('data-stage')).join() === 'reading,testing,done' && inStage('reading').join() === 'd4:0', 'switching flow tab (remembered)')
+
+// flows panel
+await click(byText('button', 'Flows'))
+const fp = document.querySelector('[data-flows-panel]')
+check(fp && [...fp.querySelectorAll('[data-flow]')].map(e => e.getAttribute('data-flow')).join() === 'code,rev,default', 'flows panel lists every flow')
+check(fp.textContent.includes('Matches cards: RV-*') && fp.textContent.includes('gh pr checks') && fp.textContent.includes('self_review'), 'flows panel: patterns, hints, step ids')
+await click(byText('button', 'Edit in plugin settings'))
+check(notes.some(n => n[0] === 'nav' && n[1].includes('plugin=workboard')), 'flows panel points to plugin settings')
+await act(async () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' })))
+await flush()
+check(!document.querySelector('[data-flows-panel]'), 'Esc closes the flows panel')
+
+// empty + error states
+state.noAgents = true
+await click(byText('button', 'Refresh'))
+check(document.querySelector('[data-agents-empty]')?.textContent.includes('No agents running'), 'empty state: No agents running')
+check(text().includes('0 agents running'), 'header with zero agents')
+state.agentsFail = true
+state.version = '0.3.0'
+storage.delete('seenVersion') // an upgrader from 0.1.0 never stored one
+await act(async () => root.unmount())
+const root2 = createRoot(document.getElementById('root'))
+await act(async () => root2.render(page.render()))
+await flush()
+check(document.querySelector('[data-agents-error]')?.textContent.includes("Couldn't load agents: transcripts unreadable"), 'error state when /agents fails')
+check(document.querySelector('[data-panel-update]')?.textContent.includes('0.3.0'), 'panel update note when the gateway is newer')
+check(document.querySelector('[data-whats-new]')?.textContent.includes('0.2.0'), "What's new banner for upgraders")
+await click(byText('button', 'Dismiss'))
+check(!document.querySelector('[data-whats-new]') && storage.get('seenVersion') === '0.2.0', "What's new dismissed (remembered)")
+
+// badges switched off in settings
+state.agentsFail = false
+state.noAgents = false
+await click(document.querySelector('[data-tab="board"]'))
+await act(async () => agentTimers()[0].fn())
+await flush()
+check(document.querySelectorAll('[data-agent-badge]').length === 3, 'badges render on the Board after the Agents tab')
+state.badges = false
+await act(async () => agentTimers()[0].fn())
+await flush()
+check(document.querySelectorAll('[data-agent-badge]').length === 0 && agentTimers().length === 0, 'badges off: no badges, no agent polling on the Board')
 
 check(errors.filter(e => !/act\(/.test(e)).length === 0, `no React errors (${errors.slice(0, 2).join(' | ')})`)
 console.log(failures ? `${failures} FAILED` : 'ALL PASS')
