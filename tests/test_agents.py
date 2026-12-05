@@ -5,6 +5,7 @@ import json
 import os
 import stat
 import sys
+import time
 import types
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -55,9 +56,22 @@ def env(tmp_path, monkeypatch):
     importlib.reload(c)
     settings = {}
     monkeypatch.setattr(c, "_plugin_settings", lambda: settings)
+    import workboard_sources as s
+    importlib.reload(s)
+    s.core = c
+    s.BACKGROUND = False  # PR lookups inline; one test checks the background path
+    gh_calls = []
+
+    def no_gh(*a, **k):  # pr_lookup is off by default: gh must never run unless a test turns it on
+        gh_calls.append(a)
+        raise AssertionError("gh called")
+    monkeypatch.setattr(s, "_RUN", no_gh)
+    monkeypatch.setattr(s, "held_locks", lambda: set())
+    monkeypatch.setattr(s, "_cmdlines", lambda: [])
     import workboard_agents as a
     importlib.reload(a)
     a.core = c
+    a.sources = s
     # Liveness: by default this "process" started long ago and its registry can't be read, so fixture
     # runs are judged like 0.3.0 did; liveness tests override these.
     orig = types.SimpleNamespace(process_start_time=a.process_start_time, live_subagents=a.live_subagents,
@@ -65,7 +79,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(a, "process_start_time", lambda: 0.0)
     monkeypatch.setattr(a, "live_subagents", lambda: None)
     monkeypatch.setattr(a, "_in_process", lambda: True)
-    return types.SimpleNamespace(core=c, ag=a, settings=settings, live=tmp_path / "live", orig=orig)
+    return types.SimpleNamespace(core=c, ag=a, src=s, settings=settings, live=tmp_path / "live", orig=orig, tmp=tmp_path,
+                                 gh_calls=gh_calls)
 
 
 @pytest.fixture
@@ -795,7 +810,7 @@ def test_newest_run_wins_and_lists_earlier_runs(env, monkeypatch):
     mine = [a for a in d["agents"] if a["key"] == "ABC-1"]
     assert len(mine) == 1 and mine[0]["id"] == "deleg_3:0" and mine[0]["state"] == "active"
     er = mine[0]["earlier_runs"]
-    assert [(r["id"], r["state"]) for r in er] == [("deleg_2:0", "interrupted"), ("deleg_1:0", "finished")]
+    assert [(r["id"], r["state"]) for r in er] == [("deleg_2:0", "superseded"), ("deleg_1:0", "finished")]  # a newer run exists
     assert er[0]["stage_label"] == "Coding" and er[0]["started"] < mine[0]["started"] and er[1]["finished_at"]
     assert d["interrupted_count"] == 0 and d["running"] == 1
 
@@ -807,13 +822,25 @@ def test_older_running_run_still_counted_as_running(env):
     assert len(d["agents"]) == 1 and d["agents"][0]["id"] == "deleg_2:0" and d["running"] == 2
 
 
-def test_newest_interrupted_loses_to_older_finished_run(env, monkeypatch):
+def test_newest_interrupted_beats_an_older_finished_run(env, monkeypatch):
+    """0.4.0: the card's latest run died and nothing newer exists: it stays visible (real stopped work)."""
     started_at(env, monkeypatch, 15)
     write_deleg(env.live, "deleg_1", [{"goal": "Build ABC-1", "status": "completed", "idle": 100}],
                 started=NOW - timedelta(minutes=200), completed=NOW - timedelta(minutes=100))
     write_deleg(env.live, "deleg_2", [{"goal": "Fix ABC-1 review", "idle": 30}], started=NOW - timedelta(minutes=60))
+    d = run(env)
+    a = by_key(d)["ABC-1"]
+    assert a["id"] == "deleg_2:0" and a["state"] == "interrupted" and [r["id"] for r in a["earlier_runs"]] == ["deleg_1:0"]
+    assert d["interrupted_count"] == 1
+
+
+def test_an_older_running_run_beats_a_newer_interrupted_one(env, monkeypatch):
+    started_at(env, monkeypatch, 15)
+    write_deleg(env.live, "deleg_1", [{"goal": "Build ABC-1", "idle": 1}], started=NOW - timedelta(minutes=90))
+    write_deleg(env.live, "deleg_2", [{"goal": "Fix ABC-1 review", "idle": 30}], started=NOW - timedelta(minutes=60))
     a = by_key(run(env))["ABC-1"]
-    assert a["id"] == "deleg_1:0" and [r["id"] for r in a["earlier_runs"]] == ["deleg_2:0"]
+    assert a["id"] == "deleg_1:0" and a["state"] == "active"
+    assert [(r["id"], r["state"]) for r in a["earlier_runs"]] == [("deleg_2:0", "superseded")]
 
 
 def test_interrupted_alone_is_shown(env, monkeypatch):
@@ -856,7 +883,7 @@ def test_resumed_run_key_from_path_takes_the_prefix_of_other_runs(env, monkeypat
     k = by_key(d)
     assert set(k) == {"ABC-2185", "ABC-2186"} and len(d["agents"]) == 2
     assert k["ABC-2185"]["id"] == "deleg_2:0" and k["ABC-2185"]["key_source"] == "hint" and k["ABC-2185"]["keyed"]
-    assert k["ABC-2186"]["id"] == "deleg_2:1" and k["ABC-2186"]["earlier_runs"][0]["state"] == "interrupted"
+    assert k["ABC-2186"]["id"] == "deleg_2:1" and k["ABC-2186"]["earlier_runs"][0]["state"] == "superseded"
     assert k["ABC-2185"]["flow"] == "code"
 
 
@@ -945,3 +972,516 @@ def test_self_reported_key_wins(env, registry):
     p.write_text(json.dumps(s))
     assert env.ag.known_keys([("deleg_2", {}, {"index": 0, "goal": RESUME})], env.ag.load_stages(),
                              env.ag.key_regex()) == {"2185": {"ABC-2185"}}
+
+
+
+# ---------------------------------------------------------------- 0.4.0: PR lookups (gh), PR titles name cards
+
+
+class FakeGh:
+    """Stands in for subprocess.run at the gh boundary: PR number -> (state, title) | an exception | (rc, stderr)."""
+
+    def __init__(self, prs):
+        self.prs, self.calls = prs, []
+
+    def __call__(self, cmd, **kw):
+        self.calls.append(cmd)
+        assert cmd[:3] == ["gh", "pr", "view"] and "--json" in cmd and kw.get("timeout")
+        v = self.prs.get(cmd[3])
+        if isinstance(v, BaseException):
+            raise v
+        if isinstance(v, tuple) and isinstance(v[0], int):
+            return types.SimpleNamespace(returncode=v[0], stdout="", stderr=v[1])
+        if v is None:
+            return types.SimpleNamespace(returncode=1, stdout="", stderr="no pull requests found")
+        if isinstance(v, str):
+            return types.SimpleNamespace(returncode=0, stdout=v, stderr="")
+        repo = cmd[cmd.index("--repo") + 1]
+        return types.SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(
+            {"state": v[0], "title": v[1], "url": f"https://github.com/{repo}/pull/{cmd[3]}"}))
+
+
+def gh_on(env, monkeypatch, prs, repo="o/r"):
+    fake = FakeGh(prs)
+    monkeypatch.setattr(env.src, "_RUN", fake)
+    env.settings["pr_lookup"] = "gh"
+    if repo:
+        env.settings["pr_repo"] = repo
+    return fake
+
+
+def test_pr_lookup_off_by_default_never_runs_gh(env):
+    write_deleg(env.live, "deleg_1", [{"goal": "Finish PR #620", "idle": 1}])
+    d = run(env)
+    assert d["pr_lookup"] == "off" and env.gh_calls == [] and by_key(d)["#620"]["key_source"] == "pr"
+    assert env.src.lookup_prs([("o/r", "620")]) == {}
+
+
+def test_repos_found_in_transcript_lines(env):
+    r = env.src.repos_in
+    assert r("terminal ok: https://github.com/acme/app/pull/620\n") == {"620": "acme/app"}
+    assert r("terminal(gh pr checks 77 -R acme/app --watch)") == {"77": "acme/app"}
+    assert r("terminal(gh pr view 78 --repo acme/app.js --json state)") == {"78": "acme/app.js"}
+    assert r("terminal(grep -R apps/web/app/ src | gh pr view 5)") == {}  # grep's -R isn't a repo
+    assert r("terminal(gh pr diff 5 -R apps/web/app/)") == {}  # a path, not owner/repo
+    assert r("ok: https://github.com/acme/app/pull/61 …(+885 chars)") == {}  # truncated number
+
+
+def test_gh_lookup_is_cached_with_ttls(env, monkeypatch):
+    fake = gh_on(env, monkeypatch, {"1": ("OPEN", "ABC-1: x"), "2": ("MERGED", "ABC-2: y")})
+    t0 = time_now = 1_000_000.0
+    got = env.src.lookup_prs([("o/r", "1"), ("o/r", "2")], now=t0)
+    assert got["o/r#1"]["state"] == "OPEN" and got["o/r#2"]["title"] == "ABC-2: y" and len(fake.calls) == 2
+    env.src.lookup_prs([("o/r", "1"), ("o/r", "2")], now=time.time() + 60)
+    assert len(fake.calls) == 2  # fresh: no gh
+    env.src.lookup_prs([("o/r", "1"), ("o/r", "2")], now=time.time() + env.src.PR_TTL_S + 5)
+    assert [c[3] for c in fake.calls[2:]] == ["1"]  # open PRs re-checked after 5 min, merged ones kept for an hour
+    p = env.core.data_dir() / "prs.json"
+    assert stat.S_IMODE(p.stat().st_mode) == 0o600 and json.loads(p.read_text())["o/r#2"]["state"] == "MERGED"
+    del time_now
+
+
+def test_gh_cache_writes_are_locked(env, monkeypatch):
+    gh_on(env, monkeypatch, {"1": ("OPEN", "ABC-1: x")})
+    seen = []
+    real = env.core._file_lock
+
+    def spy():
+        seen.append(1)
+        return real()
+    monkeypatch.setattr(env.core, "_file_lock", spy)
+    env.src.lookup_prs([("o/r", "1")])
+    assert seen
+
+
+def test_gh_failures_are_unknown_and_never_leak(env, monkeypatch):
+    import subprocess
+    fake = gh_on(env, monkeypatch, {"1": subprocess.TimeoutExpired("gh", 6), "2": FileNotFoundError("gh"),
+                                    "3": (4, "HTTP 401: Bad credentials ghp_SECRETTOKEN"), "4": "not json",
+                                    "5": json.dumps({"state": "WEIRD"})})
+    got = env.src.lookup_prs([("o/r", n) for n in "12345"])
+    assert {k: v.get("state") for k, v in got.items()} == {f"o/r#{n}": None for n in "12345"}
+    assert "timed out" in got["o/r#1"]["error"] and "not installed" in got["o/r#2"]["error"]
+    assert got["o/r#3"]["error"] == "gh exited 4" and "SECRET" not in json.dumps(got)
+    assert "SECRET" not in (env.core.data_dir() / "prs.json").read_text()
+    env.src.lookup_prs([("o/r", n) for n in "12345"], now=time.time() + 30)
+    assert len(fake.calls) == 5  # failures are cached for a minute too
+    env.src.lookup_prs([("o/r", "1")], now=time.time() + env.src.PR_FAIL_TTL_S + 5)
+    assert len(fake.calls) == 6
+    assert env.src.gh_pr_view("bad repo", 1)["error"] and env.src.gh_pr_view("o/r", "1; rm -rf /")["error"]
+    # a broken gh never breaks the board
+    write_deleg(env.live, "deleg_1", [{"goal": "Finish PR #3", "idle": 1}])
+    assert by_key(run(env))["#3"]["key_source"] == "pr"
+
+
+def test_gh_lookup_runs_in_the_background(env, monkeypatch):
+    import threading
+    gate, done = threading.Event(), threading.Event()
+    calls = []
+
+    def slow(cmd, **kw):
+        calls.append(cmd)
+        gate.wait(5)
+        done.set()
+        return types.SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({"state": "OPEN", "title": "ABC-1: t", "url": ""}))
+    monkeypatch.setattr(env.src, "_RUN", slow)
+    env.settings["pr_lookup"] = "gh"
+    env.src.BACKGROUND = True
+    t = time.time()
+    assert env.src.lookup_prs([("o/r", "1")]) == {} and time.time() - t < 1  # returns at once
+    assert env.src.lookup_prs([("o/r", "1")]) == {} and len([c for c in calls]) <= 1  # in flight: not started twice
+    gate.set()
+    assert done.wait(5)
+    for _ in range(50):
+        if env.src.lookup_prs([("o/r", "1")]).get("o/r#1", {}).get("state") == "OPEN":
+            break
+        time.sleep(0.05)
+    assert env.src.lookup_prs([("o/r", "1")])["o/r#1"]["title"] == "ABC-1: t" and len(calls) == 1
+
+
+def test_lookups_capped_per_refresh_most_important_first(env, monkeypatch):
+    fake = gh_on(env, monkeypatch, {str(n): ("OPEN", f"ABC-{n}: t") for n in range(1, 40)})
+    env.src.lookup_prs([("o/r", str(n)) for n in range(30, 0, -1)])
+    assert [c[3] for c in fake.calls] == [str(n) for n in range(30, 30 - env.src.MAX_LOOKUPS, -1)]
+
+
+def test_pr_title_names_the_card_beating_ambiguous_inference(env, monkeypatch):
+    started_at(env, monkeypatch, 15)
+    write_deleg(env.live, "deleg_1", [
+        {"goal": "Build ABC-5 (5 pts): endpoint", "idle": 50, "events": [(50, "tool", "-> terminal(gh pr view 620 -R acme/app)")]},
+        {"goal": "Build ABC-6 (3 pts): stacked", "idle": 50, "events": [(50, "tool", "-> terminal(gh pr view 620 -R acme/app)")]}],
+        started=NOW - timedelta(minutes=120))
+    write_deleg(env.live, "deleg_2", [{"goal": "The app restarted. PR #620 is pushed; finish up.", "status": "completed", "idle": 5}],
+                started=NOW - timedelta(minutes=10), completed=NOW - timedelta(minutes=5))
+    k = by_key(run(env))
+    assert k["#620"]["key_source"] == "pr"  # two cards touched #620 and no lookup: ambiguous
+    fake = gh_on(env, monkeypatch, {"620": ("OPEN", "ABC-5: endpoint")}, repo=None)
+    d = run(env)
+    k = by_key(d)
+    assert "#620" not in k and k["ABC-5"]["id"] == "deleg_2:0" and k["ABC-5"]["key_source"] == "pr-title"
+    assert fake.calls[0][fake.calls[0].index("--repo") + 1] == "acme/app"  # repo learned from the transcripts
+    assert k["ABC-5"]["pr_url"] == "https://github.com/acme/app/pull/620"
+    # the dead ABC-5 run: a newer run exists -> superseded; ABC-6 (latest run, PR title names ABC-5) stays interrupted
+    assert [(r["id"], r["state"]) for r in k["ABC-5"]["earlier_runs"]] == [("deleg_1:0", "superseded")]
+    assert k["ABC-6"]["state"] == "interrupted" and d["interrupted_count"] == 1
+
+
+def test_title_link_wins_over_a_single_keyed_run(env, monkeypatch):
+    write_deleg(env.live, "deleg_1", [{"goal": "Build ABC-6", "idle": 50, "events": [(50, "tool", "-> terminal(gh pr view 620)")]}],
+                started=NOW - timedelta(minutes=120))
+    write_deleg(env.live, "deleg_2", [{"goal": "Finish PR #620", "idle": 1}], started=NOW - timedelta(minutes=10))
+    assert by_key(run(env))["ABC-6"]["id"] == "deleg_2:0"  # 0.3.1 inference
+    gh_on(env, monkeypatch, {"620": ("OPEN", "ABC-5: the real owner")})
+    k = by_key(run(env))
+    assert k["ABC-5"]["id"] == "deleg_2:0" and k["ABC-6"]["id"] == "deleg_1:0"
+
+
+# ---------------------------------------------------------------- 0.4.0: superseding dead runs
+
+
+def dead_run_on_pr(env, monkeypatch, key="ABC-1", pr="620"):
+    started_at(env, monkeypatch, 15)
+    write_deleg(env.live, "deleg_1", [{"goal": f"Build {key}", "idle": 60,
+                                       "events": [(70, "tool", f"-> terminal(gh pr create)"), (69, "result", f"ok: https://github.com/o/r/pull/{pr}\n"),
+                                                  (60, "tool", "-> terminal(python mutate.py)")]}], started=NOW - timedelta(minutes=120))
+    env.ag.report_stage("self_review", key=key)
+    p = env.core.data_dir() / "stages.json"
+    s = json.loads(p.read_text())
+    s["by_key"][key]["ts"] = s["by_key"][key]["since"] = (NOW - timedelta(minutes=110)).timestamp()
+    p.write_text(json.dumps(s))
+
+
+@pytest.mark.parametrize("state,superseded", [("OPEN", True), ("MERGED", True), ("CLOSED", False)])
+def test_dead_latest_run_superseded_when_its_pr_is_open_or_merged(env, monkeypatch, state, superseded):
+    dead_run_on_pr(env, monkeypatch)
+    a = by_key(run(env))["ABC-1"]
+    assert a["state"] == "interrupted" and a["stage"] == "self_review"  # no lookup: real stopped work stands out
+    gh_on(env, monkeypatch, {"620": (state, "ABC-1: the thing")})
+    d = run(env)
+    a = by_key(d)["ABC-1"]
+    if superseded:
+        assert a["state"] == "superseded" and a["superseded"] and a["superseded_by"] == f"PR #620 {state.lower()}"
+        assert a["stage"] == "done" and a["timeline"][-1]["state"] == "current" and a["interrupted"]
+        assert d["interrupted_count"] == 0 and d["need_look"] == 0
+    else:  # closed without merging: the work may still be needed
+        assert a["state"] == "interrupted" and a["stage"] == "self_review" and d["interrupted_count"] == 1
+
+
+def test_pr_named_for_another_card_doesnt_supersede(env, monkeypatch):
+    dead_run_on_pr(env, monkeypatch)
+    gh_on(env, monkeypatch, {"620": ("OPEN", "XYZ-9: somebody else's")})
+    assert by_key(run(env))["ABC-1"]["state"] == "interrupted"
+    (env.core.data_dir() / "prs.json").unlink()
+    gh_on(env, monkeypatch, {"620": ("OPEN", "Docs: no key in the title")})
+    assert by_key(run(env))["ABC-1"]["state"] == "superseded"  # only ABC-1 worked on it
+
+
+def test_dead_run_without_any_pr_stays(env, monkeypatch):
+    started_at(env, monkeypatch, 15)
+    write_deleg(env.live, "deleg_1", [{"goal": "Build ABC-1", "idle": 60}], started=NOW - timedelta(minutes=120))
+    fake = gh_on(env, monkeypatch, {})
+    a = by_key(run(env))["ABC-1"]
+    assert a["state"] == "interrupted" and fake.calls == []
+
+
+def test_unkeyed_pr_card_superseded_by_its_own_pr(env, monkeypatch):
+    started_at(env, monkeypatch, 15)
+    write_deleg(env.live, "deleg_1", [{"goal": "Rebase PR #700 now", "idle": 60}], started=NOW - timedelta(minutes=120))
+    gh_on(env, monkeypatch, {"700": ("MERGED", "Docs: tidy")})
+    a = by_key(run(env))["#700"]
+    assert a["state"] == "superseded" and a["superseded_by"] == "PR #700 merged"
+
+
+# ---------------------------------------------------------------- 0.4.0: file job sources
+
+
+def job_source(tmp, **over):
+    d = tmp / "jobs"
+    d.mkdir(exist_ok=True)
+    src = {"id": "fixer", "label": "PR fixer", "dir": str(d), "log_glob": "*.job.log",
+           "log_regex": r"^app-(?P<pr>\d+)-(?P<head>[0-9a-f]{6})-(?P<kind>[a-z]+(?:-[a-z])?)-(?P<id>[0-9a-z.]+)\.job\.log$",
+           "lock_glob": "app-stack-*.lock", "status_glob": "app-stack-*.status", "result_file": "{base}.result",
+           "kind_labels": {"develop-c": "develop", "develop-d": "develop"}, "stage": "fixing",
+           "skip_regex": "^cmd:", "repo": "o/r"}
+    src.update(over)
+    return d, src
+
+
+def write_job(d, pr, kind, lines, idle=1, head="abc123", jid="x1", result=None):
+    """lines: [(minutes_ago, text)] written as '[HH:MM:SS] text'."""
+    name = f"app-{pr}-{head}-{kind}-{jid}.job.log"
+    p = d / name
+    p.write_text("".join(f"[{hms(NOW - timedelta(minutes=m))}] {t}\n" for m, t in lines) + "session_id: local-abc\n")
+    t = (NOW - timedelta(minutes=idle)).timestamp()
+    os.utime(p, (t, t))
+    if result is not None:
+        (d / name.replace(".job.log", ".result")).write_text(json.dumps(result) if isinstance(result, dict) else result)
+    return p
+
+
+def hold(env, monkeypatch, *paths):
+    keys = set()
+    for p in paths:
+        st = p.stat()
+        keys.add((os.major(st.st_dev), os.minor(st.st_dev), st.st_ino))
+    monkeypatch.setattr(env.src, "held_locks", lambda: keys)
+
+
+def test_running_job_card_in_the_sources_step_and_counted(env, monkeypatch):
+    d, src = job_source(env.tmp)
+    env.settings["job_sources"] = [src]
+    lock = d / "app-stack-620.lock"
+    lock.write_text("")
+    (d / "app-stack-620.status").write_text("#620: agent running\n")
+    for n in (563, 565):  # lock files left behind by finished jobs: nobody holds them
+        (d / f"app-stack-{n}.lock").write_text("")
+    write_job(d, 620, "conflict", [(12, "preparing clone + deps"), (11, "clone ready in 14s"), (2, "agent running"),
+                                   (2, "cmd: hermes chat --query-file /x/prompt.md")], idle=2)
+    write_job(d, 620, "review", [(60, "preparing"), (40, "pushed")], idle=40, head="def456", result={"rc": 0})  # an older job
+    hold(env, monkeypatch, lock)
+    write_deleg(env.live, "deleg_1", [{"goal": "Build ABC-9", "idle": 1}])
+    d_ = run(env)
+    a = by_key(d_)["#620"]
+    assert a["job"]["source"] == "fixer" and a["job"]["kind_label"] == "conflict" and a["title"] == "PR #620 · conflict"
+    assert a["status"] == "running" and not a["finished"] and a["stage_source"] == "source"
+    assert a["last_action"] == "agent running" and a["actions"][0]["text"] == "agent running"  # 'cmd:' skipped
+    assert a["started"] == (NOW - timedelta(minutes=12)).isoformat(timespec="seconds") and a["running_min"] == 12
+    assert a["pr"] == "#620" and a["pr_url"] == "https://github.com/o/r/pull/620" and a["job"]["status_text"] == "#620: agent running"
+    assert a["flow"] == "code" and a["stage"] == "fixing"  # the built-in flow matches every key, '#620' too
+    assert d_["running"] == 2 and d_["jobs_running"] == 1 and d_["source_errors"] == []
+    assert [(r["job"], r["state"]) for r in a["earlier_runs"]] == [("review", "finished")]  # only the newest log runs
+    js = d_["job_sources"][0]
+    assert (js["id"], js["running"], js["jobs"], js["error"]) == ("fixer", 1, 2, None)
+    # with the PR's title the job joins its card's flow, in the source's step
+    gh_on(env, monkeypatch, {"620": ("OPEN", "ABC-9: inbound ping")})
+    d_ = run(env)
+    a = by_key(d_)["ABC-9"]
+    assert a["id"].startswith("job:fixer:") and a["key_source"] == "pr-title" and a["flow"] == "code" and a["stage"] == "fixing"
+    assert "deleg_1:0" in [r["id"] for r in a["earlier_runs"]] and d_["running"] == 2  # the agent still counts
+
+
+def test_job_states_from_results_done_words_and_kinds(env, monkeypatch):
+    d, src = job_source(env.tmp)
+    env.settings["job_sources"] = [src]
+    write_job(d, 601, "review", [(30, "preparing"), (20, "pushed")], idle=20, result={"rc": 0})
+    write_job(d, 602, "develop-d", [(30, "preparing"), (20, "agent stopped early (exit 130)")], idle=20, result={"rc": 1})
+    write_job(d, 603, "conflict", [(30, "preparing"), (20, "agent running")], idle=20)  # no result, nothing holds it
+    write_job(d, 604, "review", [(30, "preparing")], idle=20, result="not json")
+    k = by_key(run(env))
+    assert (k["#601"]["status"], k["#601"]["stage"], k["#601"]["failed"]) == ("completed", "done", False)
+    assert (k["#602"]["status"], k["#602"]["failed"], k["#602"]["job"]["kind_label"]) == ("failed", True, "develop")
+    assert k["#603"]["state"] == "interrupted" and k["#603"]["stage"] == "fixing"  # died where it was
+    assert k["#604"]["status"] == "completed"
+    src2 = {**src, "result_file": None, "done_words": ["done", "stopped"], "fail_words": ["error:"]}
+    env.settings["job_sources"] = [src2]
+    (d / "app-stack-605.status").write_text("#605: agent running")
+    write_job(d, 605, "review", [(30, "agent running")], idle=20)
+    write_job(d, 606, "review", [(30, "all done")], idle=20)
+    write_job(d, 607, "review", [(30, "error: clone failed")], idle=20)
+    write_job(d, 608, "review", [(30, "#608: stopped")], idle=20)
+    (d / "app-stack-609.status").write_text("#609: done")  # left behind, but it says done
+    write_job(d, 609, "review", [(30, "pushing")], idle=20)
+    k = by_key(run(env))
+    assert k["#609"]["status"] == "completed"
+    assert k["#603"]["status"] == "completed"  # no result file configured, nothing left behind: done
+    assert k["#605"]["state"] == "interrupted"  # a status left behind without a done word
+    assert k["#606"]["status"] == k["#608"]["status"] == "completed" and k["#607"]["status"] == "failed"
+
+
+def test_lock_file_alone_is_not_running_when_locks_are_checked(env, monkeypatch):
+    d, src = job_source(env.tmp)
+    env.settings["job_sources"] = [src]
+    (d / "app-stack-620.lock").write_text("")
+    write_job(d, 620, "conflict", [(10, "agent running")], idle=5, result={"rc": 0})
+    a = by_key(run(env))["#620"]
+    assert a["finished"] and a["status"] == "completed"
+
+
+def test_lock_exists_mode_and_stale_lock_is_interrupted(env, monkeypatch):
+    d, src = job_source(env.tmp, lock_check="exists", process_pattern=r"fixer\.py .*{pr}")
+    env.settings["job_sources"] = [src]
+    (d / "app-stack-620.lock").write_text("")
+    write_job(d, 620, "conflict", [(40, "agent running")], idle=30)
+    started_at(env, monkeypatch, 20)  # the gateway started after the log's last write and no process runs the job
+    a = by_key(run(env))["#620"]
+    assert a["state"] == "interrupted"
+    monkeypatch.setattr(env.src, "_cmdlines", lambda: ["python3 fixer.py app 620 --job x"])
+    a = by_key(run(env))["#620"]
+    assert a["status"] == "running"
+    monkeypatch.setattr(env.src, "_cmdlines", lambda: ["python3 fixer.py app 6201 --job x"])  # another PR
+    assert by_key(run(env))["#620"]["state"] == "interrupted"
+    started_at(env, monkeypatch, 60)  # wrote after the gateway started: trusted until dead hours
+    assert by_key(run(env))["#620"]["status"] == "running"
+
+
+def test_weak_lock_silent_past_dead_hours_is_interrupted(env, monkeypatch):
+    d, src = job_source(env.tmp, lock_check="exists")
+    env.settings["job_sources"] = [src]
+    env.settings["agent_finished_hours"] = 24
+    (d / "app-stack-620.lock").write_text("")
+    write_job(d, 620, "conflict", [(7 * 60, "agent running")], idle=7 * 60)
+    assert by_key(run(env))["#620"]["state"] == "interrupted"
+    env.settings["agent_dead_hours"] = 0
+    assert by_key(run(env))["#620"]["status"] == "running"
+
+
+def test_process_pattern_alone_marks_running(env, monkeypatch):
+    d, src = job_source(env.tmp, lock_glob=None, status_glob=None, process_pattern=r"fixer\.py .*{pr}")
+    env.settings["job_sources"] = [src]
+    write_job(d, 620, "review", [(10, "agent running")], idle=3)
+    write_job(d, 620, "conflict", [(50, "agent running")], idle=40, head="def456")
+    monkeypatch.setattr(env.src, "_cmdlines", lambda: ["python3 fixer.py app 620"])
+    a = by_key(run(env))["#620"]
+    assert a["status"] == "running" and a["job"]["kind"] == "review"  # the newest log on the PR is the running one
+    assert [(r["job"], r["state"]) for r in a["earlier_runs"]] == [("conflict", "superseded")]  # no result: died
+
+
+def test_job_status_pr_beats_the_lock_number(env, monkeypatch):
+    d, src = job_source(env.tmp)
+    env.settings["job_sources"] = [src]
+    lock = d / "app-stack-600.lock"  # a stack lock named after its bottom PR, running a job for #602
+    lock.write_text("")
+    (d / "app-stack-600.status").write_text("#602: agent running")
+    write_job(d, 602, "review", [(5, "agent running")], idle=1)
+    hold(env, monkeypatch, lock)
+    assert by_key(run(env))["#602"]["status"] == "running"
+    env.settings["job_sources"] = [{**src, "pr_from": "lock"}]
+    assert by_key(run(env))["#602"]["status"] != "running"
+
+
+def test_job_long_wait_and_stuck(env, monkeypatch):
+    d, src = job_source(env.tmp, long_wait_regex="^agent running", long_wait_minutes=60)
+    env.settings["job_sources"] = [src]
+    gh_on(env, monkeypatch, {"620": ("OPEN", "ABC-9: x"), "621": ("OPEN", "ABC-8: y")})
+    locks = []
+    for pr, last, idle in ((620, "agent running", 50), (621, "pushing", 50)):
+        lk = d / f"app-stack-{pr}.lock"
+        lk.write_text("")
+        (d / f"app-stack-{pr}.status").write_text(f"#{pr}: {last}")
+        write_job(d, pr, "review", [(idle + 5, "preparing"), (idle, last)], idle=idle)
+        locks.append(lk)
+    hold(env, monkeypatch, *locks)
+    k = by_key(run(env))
+    assert k["ABC-9"]["state"] == "waiting" and k["ABC-8"]["state"] == "stuck"  # fixing: 15/30
+    os.utime(next(d.glob("app-620-*.job.log")), ((NOW - timedelta(minutes=100)).timestamp(),) * 2)
+    assert by_key(run(env))["ABC-9"]["state"] == "stuck"  # 100m in a 60m wait: 40m over
+
+
+def test_job_stage_not_in_flow_is_reported(env, monkeypatch):
+    d, src = job_source(env.tmp, stage="nope")
+    env.settings["job_sources"] = [src]
+    lock = d / "app-stack-620.lock"
+    lock.write_text("")
+    write_job(d, 620, "review", [(5, "agent running")], idle=1)
+    hold(env, monkeypatch, lock)
+    gh_on(env, monkeypatch, {"620": ("OPEN", "ABC-9: x")})
+    d_ = run(env)
+    assert by_key(d_)["ABC-9"]["stage"] == "coding" and "step 'nope'" in d_["source_errors"][0]
+    env.settings["flows"] = [{"id": "web", "match": ["WEB-*"], "stages": ["coding", "done"]}]
+    (env.core.data_dir() / "prs.json").unlink()
+    gh_on(env, monkeypatch, {"620": ("OPEN", "Docs: no key")})
+    d_ = run(env)  # no card key: Other agents (Running / Done), no error for that
+    assert by_key(d_)["#620"]["flow"] == "default" and by_key(d_)["#620"]["stage"] == "running" and d_["source_errors"] == []
+
+
+def test_job_sources_bad_config_and_files_are_isolated(env, monkeypatch):
+    d, src = job_source(env.tmp)
+    write_job(d, 620, "review", [(5, "pushed")], idle=1, result={"rc": 0})
+    (d / "app-x-abc123-review-1.job.log").write_text("no pr number")
+    (d / "random.job.log").write_bytes(b"\x00\xff garbage")
+    (d / "app-621-abc123-review-z.job.log").write_bytes(b"\xff\xfe\x00[12:00:00] \xffbinary\n")
+    (d / "app-stack-1.status").mkdir()  # unreadable status
+    env.settings["job_sources"] = [src, {"id": "gone", "dir": str(env.tmp / "missing"), "log_glob": "*.log", "log_regex": r"(?P<pr>\d+)"},
+                                   {"id": "nopr", "dir": str(d), "log_glob": "*.log", "log_regex": r"(\d+)"},
+                                   {"id": "badrx", "dir": str(d), "log_glob": "*.log", "log_regex": "(["},
+                                   {"id": "Bad Id", "dir": "x"}, "junk", {"id": "fixer", "dir": str(d), "log_glob": "*", "log_regex": "(?P<pr>1)"},
+                                   {"id": "nodir", "log_glob": "*", "log_regex": "(?P<pr>1)"},
+                                   {"id": "slash", "dir": str(d), "log_glob": "../*", "log_regex": "(?P<pr>1)"}]
+    write_deleg(env.live, "deleg_1", [{"goal": "Build ABC-1", "idle": 1}])
+    d_ = run(env)
+    k = by_key(d_)
+    assert k["#620"]["status"] == "completed" and "#621" in k and "ABC-1" in k
+    errs = " | ".join(d_["source_errors"])
+    for frag in ("folder not found", "'nopr': log_regex needs", "'badrx': bad log_regex", "job source #5", "job source #6",
+                 "'fixer': duplicate id", "'nodir': needs a dir", "'slash': log_glob"):
+        assert frag in errs, frag
+    assert [s["id"] for s in d_["job_sources"]] == ["fixer", "gone"] and d_["job_sources"][1]["error"].startswith("folder not found")
+    env.settings["job_sources"] = "{{ not valid"
+    assert "neither valid JSON nor YAML" in run(env)["source_errors"][0]
+    env.settings["job_sources"] = {"id": "x"}
+    assert "must be a list" in run(env)["source_errors"][0]
+    env.settings["job_sources"] = json.dumps([src])  # JSON text works (and YAML)
+    assert run(env)["job_sources"][0]["id"] == "fixer"
+
+
+def test_job_source_paths_expand_home(env, monkeypatch):
+    monkeypatch.setenv("HOME", str(env.tmp))
+    d, src = job_source(env.tmp)
+    env.settings["job_sources"] = [{**src, "dir": "~/jobs"}]
+    write_job(d, 620, "review", [(5, "pushed")], idle=1, result={"rc": 0})
+    d_ = run(env)
+    assert d_["job_sources"][0]["dir"] == str(d) and "#620" in by_key(d_)
+
+
+def test_finished_jobs_leave_after_the_window(env, monkeypatch):
+    d, src = job_source(env.tmp)
+    env.settings["job_sources"] = [src]
+    write_job(d, 620, "review", [(13 * 60, "pushed")], idle=13 * 60, result={"rc": 0})
+    write_job(d, 621, "review", [(60, "pushed")], idle=60, result={"rc": 0})
+    d_ = run(env)
+    assert set(by_key(d_)) == {"#621"} and d_["job_sources"][0]["jobs"] == 1  # old logs aren't even parsed
+
+
+def test_job_times_wrap_midnight(env, tmp_path):
+    p = tmp_path / "j.log"
+    p.write_text("[23:58:00] preparing\n[00:02:00] agent running\n")
+    mt = datetime(2026, 1, 2, 0, 2, 30)
+    os.utime(p, (mt.timestamp(), mt.timestamp()))
+    src = env.src.clean_source({"id": "x", "dir": str(tmp_path), "log_glob": "*.log", "log_regex": r"(?P<pr>\d+)"}, 0, [])
+    info = env.src.parse_job_log(p, src)
+    assert info["started"] == datetime(2026, 1, 1, 23, 58) and info["steps"][-1]["at"] == datetime(2026, 1, 2, 0, 2)
+
+
+def test_held_locks_reads_proc_locks_and_process_match(env):
+    real = importlib.reload(importlib.import_module("workboard_sources"))
+    got = real.held_locks()
+    if Path("/proc/locks").exists():
+        import fcntl
+        p = env.tmp / "held.lock"
+        with open(p, "w") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            st = p.stat()
+            assert (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino) in real.held_locks()
+        st = p.stat()
+        assert (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino) not in real.held_locks()
+        assert isinstance(real._cmdlines(), list)
+    else:
+        assert got is None
+    pr = real.process_running
+    assert pr(r"fix\.py.*{pr}", "620", ["python fix.py app 620 --x"]) and not pr(r"fix\.py.*{pr}", "62", ["python fix.py app 620"])
+    assert not pr(r"fix\.py.*{pr}", "620", None) and not pr("([{pr}", "620", ["x"])
+
+
+def test_new_040_settings_defaults_and_docs(env):
+    import yaml
+    schema = yaml.safe_load((ROOT / "plugin.yaml").read_text())["config_schema"]
+    assert schema["pr_lookup"]["default"] == "off" and schema["job_sources"]["default"] == [] and schema["pr_repo"]["default"] == ""
+    assert env.src.pr_lookup_mode() == "off" and env.src.job_sources() == []
+    for v, want in (("gh", "gh"), (True, "gh"), ("on", "gh"), ("nope", "off"), (False, "off")):
+        env.settings["pr_lookup"] = v
+        assert env.src.pr_lookup_mode() == want
+    env.settings["pr_repo"] = "not a repo"
+    assert env.src.pr_repo_setting() is None
+    readme = (ROOT / "README.md").read_text()
+    assert all(k in readme for k in ("job_sources", "pr_lookup", "pr_repo", "superseded", "log_regex", "process_pattern"))
+
+
+def test_a_crashing_source_never_hides_the_others(env, monkeypatch):
+    d, src = job_source(env.tmp)
+    env.settings["job_sources"] = [{**src, "id": "boom"}, src]
+    write_job(d, 620, "review", [(5, "pushed")], idle=1, result={"rc": 0})
+    real = env.src.collect_jobs
+    monkeypatch.setattr(env.src, "collect_jobs", lambda s, ctx: (1 / 0) if s["id"] == "boom" else real(s, ctx))
+    write_deleg(env.live, "deleg_1", [{"goal": "Build ABC-1", "idle": 1}])
+    d_ = run(env)
+    assert "#620" in by_key(d_) and "ABC-1" in by_key(d_) and "ZeroDivisionError" in d_["source_errors"][0]

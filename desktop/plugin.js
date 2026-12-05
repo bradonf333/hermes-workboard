@@ -10,6 +10,8 @@
  *    nothing here stops or steers an agent. Idle agents turn yellow ("quiet") and then
  *    red ("stuck?") after per-step thresholds from the flow config. Runs that died with a restart
  *    are gray ("interrupted"), and each card key shows only its newest run (earlier ones in the drawer).
+ *    A dead run whose card's PR is open or merged is "superseded" (gray, in Done). Jobs from file job
+ *    sources (e.g. a PR-fix bot) show as cards too: PR #, kind, started-ago, last log line, PR link.
  * Asana tasks sit under Board and Focus. All data comes from the gateway via ctx.rest.
  */
 import { Button, Codicon, Input, PALETTE_AREA, ROUTES_AREA, SIDEBAR_NAV_AREA, host } from '@hermes/plugin-sdk'
@@ -18,7 +20,7 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'workboard'
 const PAGE = '/workboard'
-const VERSION = '0.3.1'
+const VERSION = '0.4.0'
 const CHANGELOG = 'https://github.com/bradonf333/hermes-workboard/blob/main/CHANGELOG.md'
 const POLL_MS = 2 * 60 * 1000
 const FRESH_MS = 24 * 60 * 60 * 1000 // notes/moves younger than this glow
@@ -93,7 +95,7 @@ const chipStyle = tone => {
     background: c ? `color-mix(in srgb, ${c} 17%, transparent)` : 'var(--ui-bg-secondary)', color: c ? `color-mix(in srgb, ${c} 75%, var(--ui-text-primary))` : 'var(--ui-text-tertiary)'
   }
 }
-const Chip = ({ tone, children, ...rest }) => jsx('span', { ...rest, style: chipStyle(tone), children })
+const Chip = ({ tone, children, style, ...rest }) => jsx('span', { ...rest, style: { ...chipStyle(tone), ...style }, children })
 
 function Dot({ color }) {
   return jsx('span', { style: { width: 8, height: 8, borderRadius: '50%', background: color, display: 'inline-block' } })
@@ -119,7 +121,7 @@ function Tabs({ value, onChange, agents }) {
 
 // ------------------------------------------------------------------ idle state
 
-/** 'active' | 'waiting' | 'quiet' | 'stuck' | 'finished' | 'interrupted'. A 0.2.0 gateway sends only stale/waiting. */
+/** 'active' | 'waiting' | 'quiet' | 'stuck' | 'finished' | 'interrupted' | 'superseded'. A 0.2.0 gateway sends only stale/waiting. */
 const agentState = a => a.state || (a.finished ? 'finished' : a.stale ? 'stuck' : a.waiting ? 'waiting' : 'active')
 const dotColor = st => (st === 'stuck' ? STUCK : st === 'quiet' ? QUIET : OK)
 /** "quiet after 40m · stuck after 75m" for a step (null = never). */
@@ -133,16 +135,20 @@ const stepThresholds = (q, s) => (q == null && s == null ? 'no alarm' : `${q != 
 
 function AgentBadge({ a, onOpenAgent }) {
   const st = agentState(a)
-  const tone = st === 'interrupted' ? 'off' : st === 'stuck' || a.failed ? 'bad' : st === 'quiet' ? 'quiet' : a.finished ? 'ok' : null
-  const label = st === 'interrupted'
+  const tone = st === 'interrupted' || st === 'superseded' ? 'off' : st === 'stuck' || a.failed ? 'bad' : st === 'quiet' ? 'quiet' : a.finished ? 'ok' : null
+  const label = st === 'superseded'
+    ? `superseded · ${a.superseded_by}`
+    : st === 'interrupted'
     ? `interrupted · ${a.stage_label}`
+    : a.job && !a.finished
+    ? `${a.stage_label} · ${a.job.kind_label} · ${mins(a.stage_min)}${st === 'stuck' ? ` · stuck? ${mins(a.idle_min)}` : st === 'quiet' ? ` · quiet ${mins(a.idle_min)}` : ''}`
     : a.finished
     ? (a.failed ? `agent ${a.status}` : `agent finished${a.pr ? ` · PR ${a.pr}` : ''}`)
     : `${a.stage_label} · ${mins(a.stage_min)}${st === 'stuck' ? ` · stuck? ${mins(a.idle_min)}` : st === 'quiet' ? ` · quiet ${mins(a.idle_min)}` : st === 'waiting' ? ' · waiting' : ''}`
   return jsxs('div', {
     'data-agent-badge': a.key,
     'data-tone': tone || 'run',
-    title: st === 'interrupted' ? 'The agent stopped when Hermes restarted (read-only)' : 'Agent working on this ticket (read-only)',
+    title: st === 'superseded' ? 'A run that died, no longer needed: the PR is open or merged' : st === 'interrupted' ? 'The agent stopped when Hermes restarted (read-only)' : a.job ? `${a.job.source_label} job on this ticket (read-only)` : 'Agent working on this ticket (read-only)',
     onClick: e => { e.stopPropagation(); onOpenAgent(a.id) },
     style: {
       display: 'flex', alignItems: 'center', gap: 6, marginTop: 7, padding: '3px 8px', borderRadius: 6, fontSize: 11, cursor: 'pointer',
@@ -356,9 +362,16 @@ const agentsByKey = agents => {
   return m
 }
 
+/** PR chip: opens the PR when the gateway knows its URL. */
+function PrChip({ a }) {
+  if (!a.pr) return null
+  if (!a.pr_url) return jsx(Chip, { tone: 'acc', children: `PR ${a.pr}` })
+  return jsx(Chip, { tone: 'acc', 'data-pr-link': a.pr_url, title: `Open ${a.pr_url}`, style: { ...chipStyle('acc'), cursor: 'pointer', textDecoration: 'underline' }, onClick: e => { e.stopPropagation(); openUrl(a.pr_url) }, children: `PR ${a.pr} ↗` })
+}
+
 function AgentCard({ a, onOpen }) {
   const st = agentState(a)
-  const off = st === 'interrupted'
+  const off = st === 'interrupted' || st === 'superseded'
   const edge = off ? GRAY : st === 'stuck' || a.failed ? STUCK : st === 'quiet' ? QUIET : a.finished ? OK : JIRA
   return jsxs('div', {
     'data-agent': a.id,
@@ -378,16 +391,20 @@ function AgentCard({ a, onOpen }) {
         ]
       }),
       jsx('div', { style: { color: 'var(--ui-text-primary)', lineHeight: 1.35, marginTop: 5, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }, children: a.title }),
+      a.job && jsx('div', { 'data-job-source': a.job.source, style: { ...S.faint, fontSize: 10.5, marginTop: 4 }, children: a.job.source_label }),
       a.last_action && jsx('div', { 'data-last': true, style: { fontFamily: MONO, fontSize: 11, marginTop: 6, color: 'var(--ui-text-tertiary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }, children: `› ${a.last_action}` }),
       jsxs('div', {
         style: { display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 6 },
         children: [
-          a.pr && jsx(Chip, { tone: 'acc', children: `PR ${a.pr}` }),
+          jsx(PrChip, { a }),
+          a.job && jsx(Chip, { 'data-job-kind': a.job.kind, title: `${a.job.source_label} job`, children: a.job.kind_label }),
+          a.job && jsx(Chip, { 'data-job-started': true, title: a.started, children: `started ${ago(a.started)}` }),
           a.ci && jsx(Chip, { tone: 'warn', children: 'CI running' }),
           st === 'waiting' && !a.ci && jsx(Chip, { children: 'waiting' }),
           st === 'quiet' && jsx(Chip, { tone: 'quiet', 'data-quiet': true, children: `quiet ${mins(a.idle_min)}` }),
           st === 'stuck' && jsx(Chip, { tone: 'bad', 'data-stale': true, children: `stuck? ${mins(a.idle_min)}` }),
-          off && jsx(Chip, { tone: 'off', 'data-interrupted': true, title: 'Hermes restarted (or its process ended) while this agent ran; it is not running any more', children: `interrupted · ${ago(a.last_activity)}` }),
+          st === 'interrupted' && jsx(Chip, { tone: 'off', 'data-interrupted': true, title: a.job ? 'The job stopped without finishing: nothing holds it and it left no result' : 'Hermes restarted (or its process ended) while this agent ran; it is not running any more', children: `interrupted · ${ago(a.last_activity)}` }),
+          st === 'superseded' && jsx(Chip, { tone: 'off', 'data-superseded': true, title: 'This run died, but the work went on: the card\'s PR exists', children: `superseded · ${a.superseded_by}` }),
           a.finished && !a.failed && !off && jsx(Chip, { tone: 'ok', children: '✓ done' }),
           a.failed && jsx(Chip, { tone: 'bad', children: a.status })
         ]
@@ -471,7 +488,8 @@ function AgentDrawer({ a, onClose }) {
     quiet: { tone: 'quiet', text: `quiet · no activity ${mins(a.idle_min)}` },
     waiting: { text: 'in a long wait' },
     active: { tone: 'ok', text: 'active' },
-    interrupted: { tone: 'off', text: `interrupted · last activity ${ago(a.last_activity)}` }
+    interrupted: { tone: 'off', text: `interrupted · last activity ${ago(a.last_activity)}` },
+    superseded: { tone: 'off', text: `superseded · ${a.superseded_by}` }
   }[st]
   return jsxs('div', {
     'data-agent-drawer': a.id,
@@ -485,16 +503,23 @@ function AgentDrawer({ a, onClose }) {
       ] }),
       jsx('div', { style: { fontSize: 14.5, fontWeight: 600, color: 'var(--ui-text-primary)', margin: '10px 0', lineHeight: 1.4 }, children: a.goal }),
       jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 5 }, children: [
-        a.pr && jsx(Chip, { tone: 'acc', children: `PR ${a.pr}` }),
+        jsx(PrChip, { a }),
         jsx(Chip, { children: `${a.flow_label} flow` }),
         jsx(Chip, { children: a.finished ? `ran ${mins(a.running_min)}` : `running ${mins(a.running_min)}` }),
         stateChip && jsx(Chip, { tone: stateChip.tone, 'data-state-chip': st, children: stateChip.text }),
         a.ci && jsx(Chip, { tone: 'warn', children: 'CI running' }),
         a.failed && jsx(Chip, { tone: 'bad', children: a.status }),
-        jsx(Chip, { title: 'How the step was decided', children: a.stage_source === 'reported' ? 'step reported by the agent' : a.stage_source === 'hint' ? 'step guessed from tool calls' : 'no step reported' })
+        jsx(Chip, { title: 'How the step was decided', children: a.stage_source === 'source' ? `step set by the ${a.job?.source_label || 'job'} source` : a.stage_source === 'reported' ? 'step reported by the agent' : a.stage_source === 'hint' ? 'step guessed from tool calls' : 'no step reported' })
       ] }),
       !a.finished && 'stuck_after' in a && jsx('div', { 'data-thresholds': true, style: { ...S.muted, fontSize: 11.5, marginTop: 8 }, children: `${a.stage_label}: ${thresholdText(a.quiet_after, a.stuck_after)}` }),
-      st === 'interrupted' && jsx('div', { 'data-interrupted-note': true, style: { ...S.muted, fontSize: 11.5, marginTop: 8 }, children: `Not running any more: Hermes restarted (or the process running it ended) while it was in ${a.stage_label}. Hermes still lists it as running; the parent chat may have started a new run.` }),
+      st === 'interrupted' && jsx('div', { 'data-interrupted-note': true, style: { ...S.muted, fontSize: 11.5, marginTop: 8 }, children: a.job ? `Not running any more: the job stopped in ${a.stage_label} without finishing (nothing holds its lock, no process runs it, no result).` : `Not running any more: Hermes restarted (or the process running it ended) while it was in ${a.stage_label}. Hermes still lists it as running; the parent chat may have started a new run.` }),
+      st === 'superseded' && jsx('div', { 'data-superseded-note': true, style: { ...S.muted, fontSize: 11.5, marginTop: 8 }, children: `This run died (Hermes restarted while it ran), but nothing needs doing: ${a.superseded_by}.` }),
+      a.job && jsxs('div', { 'data-job-info': true, style: { ...S.muted, fontSize: 11.5, marginTop: 8, lineHeight: 1.6 }, children: [
+        jsx('div', { children: `${a.job.source_label} · ${a.job.kind_label} job · started ${ago(a.started)}` }),
+        a.job.status_text && jsx('div', { children: `Status: ${a.job.status_text}` }),
+        jsx('div', { style: { fontFamily: MONO, fontSize: 11, wordBreak: 'break-all' }, children: a.job.log })
+      ] }),
+      a.pr_url && jsx('div', { style: { marginTop: 8 }, children: jsx(Button, { size: 'sm', variant: 'ghost', onClick: () => openUrl(a.pr_url), children: jsx('span', { 'data-open-pr': true, children: `Open PR ${a.pr} ↗` }) }) }),
       a.note && jsx('div', { style: { color: GLOW, marginTop: 10 }, children: `● ${a.note}` }),
       jsx('div', {
         'data-timeline': true,
@@ -509,8 +534,8 @@ function AgentDrawer({ a, onClose }) {
           ]
         }, t.id))
       }),
-      jsx('div', { style: { ...S.section, marginBottom: 6 }, children: 'Recent actions' }),
-      a.actions.length === 0 && jsx('div', { style: S.faint, children: 'No tool calls yet.' }),
+      jsx('div', { style: { ...S.section, marginBottom: 6 }, children: a.job ? 'Recent log lines' : 'Recent actions' }),
+      a.actions.length === 0 && jsx('div', { style: S.faint, children: a.job ? 'No log lines yet.' : 'No tool calls yet.' }),
       ...a.actions.map((x, i) => jsxs('div', {
         'data-action': i,
         style: { display: 'flex', gap: 8, fontFamily: MONO, fontSize: 11, padding: '3px 0', borderBottom: S.border, color: 'var(--ui-text-secondary)' },
@@ -519,14 +544,14 @@ function AgentDrawer({ a, onClose }) {
       a.earlier_runs?.length > 0 && jsxs('div', { 'data-earlier-runs': true, children: [
         jsx('div', { style: { ...S.section, margin: '16px 0 6px' }, children: 'Earlier runs' }),
         ...a.earlier_runs.map(r => {
-          const rs = r.state === 'interrupted' ? { tone: 'off', text: 'interrupted' } : r.state === 'finished' ? (r.status === 'completed' ? { tone: 'ok', text: 'done' } : { tone: 'bad', text: r.status }) : r.state === 'stuck' ? { tone: 'bad', text: 'stuck?' } : r.state === 'quiet' ? { tone: 'quiet', text: 'quiet' } : { text: 'running' }
+          const rs = r.state === 'superseded' ? { tone: 'off', text: 'superseded' } : r.state === 'interrupted' ? { tone: 'off', text: 'interrupted' } : r.state === 'finished' ? (r.status === 'completed' ? { tone: 'ok', text: 'done' } : { tone: 'bad', text: r.status }) : r.state === 'stuck' ? { tone: 'bad', text: 'stuck?' } : r.state === 'quiet' ? { tone: 'quiet', text: 'quiet' } : { text: 'running' }
           return jsxs('div', {
             'data-earlier-run': r.id, 'data-state': r.state,
             style: { display: 'flex', gap: 8, alignItems: 'center', fontSize: 11.5, padding: '4px 0', borderBottom: S.border, color: 'var(--ui-text-secondary)' },
             children: [
               jsx('span', { style: { ...S.faint, flexShrink: 0, fontFamily: MONO, fontSize: 11 }, title: r.started, children: `${(r.started || '').slice(5, 10)} ${(r.started || '').slice(11, 16)}` }),
               jsx(Chip, { tone: rs.tone, children: rs.text }),
-              jsx('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: `last step: ${r.stage_label}` }),
+              jsx('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: `${r.job ? `${r.job} job · ` : ''}last step: ${r.stage_label}` }),
               jsx('span', { style: S.faint, children: mins(r.running_min || 0) })
             ]
           }, r.id)
@@ -583,6 +608,29 @@ function FlowsPanel({ data, onClose }) {
           }, st.id))
         ]
       }, f.id)),
+      jsxs('div', { 'data-job-sources': true, style: { margin: '14px 0 10px' }, children: [
+        jsx('div', { style: { fontWeight: 600, color: 'var(--ui-text-primary)', marginBottom: 4 }, children: 'Job sources' }),
+        jsx('div', { style: { ...S.muted, fontSize: 11.5, marginBottom: 6, lineHeight: 1.5 }, children: 'External jobs read from files (a lock while running, a status line, a log per job), shown as cards in the step each source names. Setting: job_sources.' }),
+        !(data?.job_sources?.length) && jsx('div', { style: { ...S.faint, fontSize: 11.5 }, children: 'None configured.' }),
+        ...(data?.job_sources || []).map(s => jsxs('div', {
+          'data-job-source-row': s.id,
+          style: { border: S.border, borderRadius: 8, padding: 8, margin: '4px 0', background: 'color-mix(in srgb, var(--ui-bg-secondary) 45%, transparent)' },
+          children: [
+            jsxs('div', { style: { display: 'flex', gap: 8, alignItems: 'baseline' }, children: [
+              jsx('span', { style: { color: 'var(--ui-text-primary)', flex: 1 }, children: s.label }),
+              jsx('span', { 'data-source-counts': s.id, style: { ...S.faint, fontSize: 11 }, children: `${s.running} running · ${s.jobs} recent` }),
+              jsx('code', { style: { fontSize: 11, ...S.muted }, children: s.id })
+            ] }),
+            jsx('div', { style: { fontFamily: MONO, fontSize: 10.5, ...S.faint, marginTop: 3, wordBreak: 'break-all' }, children: `${s.dir}/${s.log_glob}` }),
+            jsx('div', { style: { ...S.faint, fontSize: 11, marginTop: 2 }, children: `running → ${s.stage || 'the flow\'s start step'}${s.lock_glob ? ` · lock ${s.lock_glob} (${s.lock_check})` : ''}${s.process_pattern ? ' · process check' : ''}` }),
+            s.error && jsx('div', { 'data-source-error': s.id, style: { color: RED, fontSize: 11.5, marginTop: 3 }, children: s.error })
+          ]
+        }, s.id)),
+        data?.source_errors?.length > 0 && jsx('div', { 'data-source-errors': true, style: { color: RED, fontSize: 12, marginTop: 6 }, children: data.source_errors.map((e, i) => jsx('div', { children: e }, i)) }),
+        jsx('div', { 'data-pr-lookup': data?.pr_lookup || 'off', style: { ...S.muted, fontSize: 11.5, marginTop: 8, lineHeight: 1.5 }, children: data?.pr_lookup === 'gh'
+          ? 'PR lookups: gh (cached 5 min). A PR\'s title names its card, and an open or merged PR retires the card\'s dead run.'
+          : 'PR lookups: off. Set pr_lookup to gh so PR titles name cards and open/merged PRs retire dead runs.' })
+      ] }),
       jsxs('div', { style: { display: 'flex', gap: 8, marginTop: 6 }, children: [
         jsx(Button, { size: 'sm', onClick: () => host.navigate(`/settings?tab=plugins&plugin=${ID}`), children: 'Edit in plugin settings' }),
         jsx(Button, { size: 'sm', variant: 'ghost', onClick: copy, children: 'Copy as JSON' })
@@ -598,7 +646,7 @@ function WhatsNew({ onDismiss }) {
     style: { display: 'flex', alignItems: 'center', gap: 10, margin: '10px 16px 0', padding: '8px 12px', borderRadius: 8, fontSize: 12.5, background: `color-mix(in srgb, ${JIRA} 14%, transparent)`, color: 'var(--ui-text-secondary)' },
     children: [
       jsx(Codicon, { name: 'sparkle', size: 14 }),
-      jsxs('span', { style: { flex: 1 }, children: [jsx('b', { children: `Workboard ${VERSION}: ` }), 'agents that stopped when Hermes restarted now show gray as "interrupted" instead of "stuck?", each card shows only its newest run (earlier runs are in its details), and resumed agents find their card from paths like resume-123.md.'] }),
+      jsxs('span', { style: { flex: 1 }, children: [jsx('b', { children: `Workboard ${VERSION}: ` }), 'dead runs step aside once a newer run exists or the card\'s PR is open or merged ("superseded"), PR titles name their card, and external jobs (file job sources, e.g. a PR-fix bot) show on the board and count as running. New settings: job_sources, pr_lookup.'] }),
       jsx(Button, { size: 'sm', variant: 'ghost', onClick: () => openUrl(CHANGELOG), children: 'Changelog' }),
       jsx(Button, { size: 'sm', variant: 'ghost', onClick: onDismiss, children: 'Dismiss' })
     ]

@@ -48,7 +48,7 @@ const plugin = (await import(pathToFileURL(join(tmp, 'plugin.mjs')).href)).defau
 
 // ---- fake backend
 const iso = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString()
-const state = { jira: false, asana: true, agents: true, badges: true, agentsFail: false, noAgents: false, dupes: false, version: '0.3.1' }
+const state = { jira: false, asana: true, agents: true, badges: true, agentsFail: false, noAgents: false, dupes: false, version: '0.4.0' }
 const steps = ids => ids.map(([id, label]) => ({ id, label }))
 const CODE_TH = { queued: [null, null], coding: [15, 30], self_review: [20, 45], ci: [40, 75], in_review: [null, null], fixing: [15, 30], done: [null, null] }
 const CODE = steps([['queued', 'Queued'], ['coding', 'Coding'], ['self_review', 'Self review'], ['ci', 'Waiting on CI'], ['in_review', 'In review'], ['fixing', 'Fixing PR comments'], ['done', 'Done']])
@@ -66,12 +66,16 @@ const REV = steps([['reading', 'Reading'], ['testing', 'Testing'], ['done', 'Don
 const agentsData = () => ({
   enabled: true, badges: state.badges, poll_seconds: 15, quiet_minutes: 15, stuck_minutes: 45, stale_minutes: 45, finished_hours: 12, errors: [],
   flow_errors: ["flow 'x' step 'a': quiet_after (30) must be less than stuck_after (30); quiet ignored"],
+  pr_lookup: 'gh', jobs_running: 1,
+  job_sources: [{ id: 'fixer', label: 'PR fixer', dir: '/home/u/fixer/results', stage: 'fixing', log_glob: '*.job.log', lock_glob: 'app-stack-*.lock', status_glob: 'app-stack-*.status', lock_check: 'held', process_pattern: 'fixer\\.py.*{pr}', running: 1, jobs: 3, error: null },
+    { id: 'gone', label: 'Old jobs', dir: '/nowhere', stage: null, log_glob: '*.log', lock_glob: null, status_glob: null, lock_check: 'held', process_pattern: null, running: 0, jobs: 0, error: 'folder not found: /nowhere' }],
+  source_errors: ["job source 'gone': folder not found: /nowhere", "job source 'x': bad log_regex '(['"],
   flows: [{ id: 'code', label: 'Code', match: ['*'], stages: CODE.map(s => (s.id === 'ci' ? { ...s, hints: ['gh pr checks'] } : s)) }, { id: 'rev', label: 'Reviews', match: ['RV-*'], stages: REV.map(s => ({ ...s, quiet_after: 15, stuck_after: 45, quiet_custom: false, stuck_custom: false })) }, { id: 'default', label: 'Other agents', match: ['*'], stages: steps([['running', 'Running'], ['done', 'Done']]).map(s => ({ ...s, quiet_after: 15, stuck_after: 45 })) }],
   agents: state.noAgents ? [] : [
     ...(state.dupes ? [agent('d12:0', 'ABC-2', 'fixing', { finished: true, interrupted: true, status: 'interrupted', state: 'interrupted', started: iso(5) })] : []),
     // newest run on ABC-2; the gateway folds the older ones into earlier_runs (newest first)
     agent('d1:0', 'ABC-2', 'coding', { ci: false, earlier_runs: [
-      { id: 'd8:0', started: '2026-12-04T13:02:56', state: 'interrupted', status: 'interrupted', stage: 'self_review', stage_label: 'Self review', finished_at: '2026-12-04T13:48:24', running_min: 45 },
+      { id: 'd8:0', started: '2026-12-04T13:02:56', state: 'superseded', status: 'interrupted', stage: 'self_review', stage_label: 'Self review', finished_at: '2026-12-04T13:48:24', running_min: 45 },
       { id: 'd6:0', started: '2026-12-04T09:10:00', state: 'finished', status: 'completed', stage: 'done', stage_label: 'Done', finished_at: '2026-12-04T10:00:00', running_min: 50 }] }),
     // an older gateway (or a race) may still send a newer interrupted duplicate: the badge must ignore it
     ...(state.dupes ? [agent('d11:0', 'ABC-2', 'fixing', { finished: true, interrupted: true, status: 'interrupted', state: 'interrupted', started: iso(10) })] : []),
@@ -81,14 +85,21 @@ const agentsData = () => ({
     agent('d4:0', 'RV-1', 'reading', { flow: 'rev' }),
     agent('d5:0', 'ABC-9', 'ci', { ci: true, pr: '#619', state: 'waiting', waiting: true }),
     // a run that died with a restart and was never resumed
-    agent('d10:0', 'ABC-6', 'self_review', { finished: true, interrupted: true, status: 'interrupted', state: 'interrupted', idle_min: 52, last_activity: iso(52), finished_at: iso(52) })
+    agent('d10:0', 'ABC-6', 'self_review', { finished: true, interrupted: true, status: 'interrupted', state: 'interrupted', idle_min: 52, last_activity: iso(52), finished_at: iso(52) }),
+    // a file-source job (an external PR-fix bot) on its card, found via the PR's title
+    agent('job:fixer:app-620-abc-conflict-1.job.log', 'ABC-7', 'fixing', { title: 'PR #620 · conflict', goal: 'PR fixer: conflict job on PR #620 (app-620-abc-conflict-1.job.log)', key_source: 'pr-title',
+      pr: '#620', pr_url: 'https://github.com/o/r/pull/620', stage_source: 'source', started: iso(12), stage_min: 12, running_min: 12, last_action: 'agent running', state: 'waiting', waiting: true,
+      actions: [{ at: '2026-12-04T13:10:00', text: 'agent running' }, { at: '2026-12-04T13:00:00', text: 'preparing clone + deps' }],
+      job: { source: 'fixer', source_label: 'PR fixer', kind: 'conflict', kind_label: 'conflict', log: 'app-620-abc-conflict-1.job.log', status_text: '#620: agent running' } }),
+    // a dead run whose card's PR got merged: gray, in Done
+    agent('d13:0', 'ABC-8', 'done', { finished: true, interrupted: true, status: 'interrupted', state: 'superseded', superseded: true, superseded_by: 'PR #621 merged', pr: '#621', pr_url: 'https://github.com/o/r/pull/621', last_activity: iso(200) })
   ],
-  running: state.noAgents ? 0 : 5, need_look: state.noAgents ? 0 : 1, quiet_count: state.noAgents ? 0 : 1, interrupted_count: state.noAgents ? 0 : 1
+  running: state.noAgents ? 0 : 6, need_look: state.noAgents ? 0 : 1, quiet_count: state.noAgents ? 0 : 1, interrupted_count: state.noAgents ? 0 : 1
 })
 const card = (key, title, column, extra = {}) => ({ key, title, column, status: column, type: 'Story', priority: 'Major', points: 3, epic: 'Platform — core', sprint: 'S24', done: column === 'Done', url: `https://j/browse/${key}`, ...extra })
 const board = {
   board: { id: 38, name: 'Team Board' }, columns: ['To Do', 'In Progress', 'Code Review', 'QA', 'Done'], done_days: 7, only_mine: true, fetched_at: iso(0),
-  cards: [card('ABC-1', 'Plan the thing', 'To Do'), card('ABC-6', 'Thing whose agent died', 'To Do'), card('ABC-3', 'Review the thing', 'Code Review'), card('ABC-2', 'Build the thing', 'In Progress', { note: { text: 'built, PR #212 open', by: 'Hermes', at: iso(5) } }), card('ABC-4', 'Bug in QA', 'QA', { type: 'Bug' }), card('ABC-5', 'Shipped thing', 'Done'),
+  cards: [card('ABC-1', 'Plan the thing', 'To Do'), card('ABC-6', 'Thing whose agent died', 'To Do'), card('ABC-3', 'Review the thing', 'Code Review'), card('ABC-2', 'Build the thing', 'In Progress', { note: { text: 'built, PR #212 open', by: 'Hermes', at: iso(5) } }), card('ABC-7', 'Inbound ping endpoint', 'In Progress'), card('ABC-4', 'Bug in QA', 'QA', { type: 'Bug' }), card('ABC-5', 'Shipped thing', 'Done'), card('ABC-8', 'Merged thing', 'Done'),
     ...Array.from({ length: 12 }, (_, i) => card(`ABC-${100 + i}`, `QA item ${i}`, 'QA'))]
 }
 const calls = []
@@ -138,7 +149,7 @@ const root = createRoot(document.getElementById('root'))
 await act(async () => root.render(page.render()))
 await flush()
 check(text().includes('Connect Jira'), 'no Jira -> setup screen')
-check(storage.get('seenVersion') === '0.3.1', 'fresh install: What\'s new marked as seen')
+check(storage.get('seenVersion') === '0.4.0', 'fresh install: What\'s new marked as seen')
 await click(byText('button', 'Show agents'))
 check(document.querySelector('[data-agents-view]') && document.querySelectorAll('[data-stage]').length === 7, 'Agents tab works without Jira')
 await click(document.querySelector('[data-tab="board"]'))
@@ -148,7 +159,7 @@ check(notes.some(n => n[0] === 'nav' && n[1].includes('plugin=workboard')), 'set
 
 state.jira = true
 await click(byText('button', 'Check again'))
-check(text().includes('Team Board') && text().includes('18 tickets'), 'header shows board + count')
+check(text().includes('Team Board') && text().includes('20 tickets'), 'header shows board + count')
 check(document.querySelectorAll('[data-column]').length === 5, 'Board view: one column per board column')
 check(cardsIn('To Do').join() === 'ABC-1,ABC-6' && cardsIn('Code Review').join() === 'ABC-3' && cardsIn('QA').length === 13, 'cards land in their columns')
 check(text().includes('last 7 days'), 'Done column says how far back it goes')
@@ -165,7 +176,9 @@ check(badge('ABC-2')?.getAttribute('data-tone') === 'run' && badge('ABC-5')?.get
 check(badge('ABC-5')?.textContent === '🤖 agent finished · PR #616', 'finished agent badge')
 check(!badge('ABC-1'), 'no badge without a matching agent')
 check(badge('ABC-6')?.textContent === '🤖 interrupted · Self review' && badge('ABC-6').getAttribute('data-tone') === 'off', `interrupted-only card: gray "interrupted · <step>" badge (${badge('ABC-6')?.textContent})`)
-check(document.querySelector('[data-agents-summary]')?.textContent === '5 agents running · 1 needs a look', `header counts only stuck agents (${document.querySelector('[data-agents-summary]')?.textContent})`)
+check(badge('ABC-7')?.textContent === '🤖 Fixing PR comments · conflict · 12m' && badge('ABC-7').getAttribute('data-tone') === 'run', `job badge: step + kind + time (${badge('ABC-7')?.textContent})`)
+check(badge('ABC-8')?.textContent === '🤖 superseded · PR #621 merged' && badge('ABC-8').getAttribute('data-tone') === 'off', `superseded badge is gray with the PR (${badge('ABC-8')?.textContent})`)
+check(document.querySelector('[data-agents-summary]')?.textContent === '6 agents running · 1 needs a look', `header counts only stuck agents (${document.querySelector('[data-agents-summary]')?.textContent})`)
 check(document.querySelector('[data-quiet-count]')?.textContent === '· 1 quiet', 'header: quiet agents as a muted extra')
 check(document.querySelector('[data-interrupted-count]')?.textContent === '· 1 interrupted', 'header: interrupted runs as a muted extra, not in "need a look"')
 check(!document.querySelector('[data-whats-new]'), "no What's new banner after a fresh install")
@@ -194,7 +207,7 @@ await click(document.querySelector('[data-tab="focus"]'))
 check(storage.get('view') === 'focus', 'Focus choice remembered')
 check(agentTimers().length === 0, 'Focus view: no agent polling')
 const now = [...document.querySelectorAll('[data-now] [data-card]')].map(e => e.getAttribute('data-card'))
-check(now.join() === 'ABC-2,ABC-3', 'Focus "Now" = In Progress + Code Review')
+check(now.join() === 'ABC-2,ABC-7,ABC-3', 'Focus "Now" = In Progress + Code Review')
 check(document.querySelector('[data-activity]')?.textContent.includes('Hermes: built, PR #212 open') && text().includes('→ Code Review · Bradon'), 'activity feed shows notes + moves')
 check(document.querySelectorAll('[data-column]').length === 3 && cardsIn('QA').length === 8 && text().includes('+5 more'), 'Focus: compact To Do / QA / Done with "+N more"')
 const glow = document.querySelector('[data-now] [data-card="ABC-3"]').style.boxShadow
@@ -235,10 +248,10 @@ check(!document.querySelector('[data-asana="11"]') && storage.get('asanaOpen') =
 // ---- Agents tab (mockup D)
 await click(document.querySelector('[data-tab="agents"]'))
 check(storage.get('view') === 'agents' && agentTimers().length === 1, 'Agents tab remembered + polling')
-check([...document.querySelectorAll('[data-flow-tab]')].map(e => e.textContent).join('|') === 'Code6|Reviews1', 'flow tabs with counts (empty fallback hidden)')
+check([...document.querySelectorAll('[data-flow-tab]')].map(e => e.textContent).join('|') === 'Code8|Reviews1', 'flow tabs with counts (empty fallback hidden)')
 check([...document.querySelectorAll('[data-stage]')].map(e => e.getAttribute('data-stage')).join() === 'queued,coding,self_review,ci,in_review,fixing,done', 'columns = the flow\'s steps')
 const inStage = st => [...document.querySelectorAll(`[data-stage="${st}"] [data-agent]`)].map(e => e.getAttribute('data-agent'))
-check(inStage('coding').join() === 'd1:0' && inStage('self_review').join() === 'd2:0,d10:0' && inStage('done').join() === 'd3:0' && inStage('ci').join() === 'd5:0', `agents land in their step; interrupted keeps its step (${inStage('self_review')})`)
+check(inStage('coding').join() === 'd1:0' && inStage('self_review').join() === 'd2:0,d10:0' && inStage('done').join() === 'd3:0,d13:0' && inStage('ci').join() === 'd5:0' && inStage('fixing').join() === 'd7:0,job:fixer:app-620-abc-conflict-1.job.log', `agents land in their step; interrupted keeps its step (${inStage('self_review')})`)
 const card2 = document.querySelector('[data-agent="d2:0"]')
 const card7 = document.querySelector('[data-agent="d7:0"]')
 const card1 = document.querySelector('[data-agent="d1:0"]')
@@ -258,6 +271,16 @@ const card10 = document.querySelector('[data-agent="d10:0"]')
 check(card10.getAttribute('data-state') === 'interrupted' && (card10.style.borderLeft.includes('139, 143, 152') || card10.style.borderLeft.includes('8b8f98')), `interrupted agent: gray left edge (${card10.style.borderLeft})`)
 check(card10.style.opacity === '0.62' && card10.querySelector('[data-interrupted]')?.textContent === 'interrupted · 52m ago', `interrupted agent: muted + gray chip (${card10.querySelector('[data-interrupted]')?.textContent})`)
 check(!card10.querySelector('[data-stale]') && !card10.querySelector('[data-quiet]') && !card10.querySelector('[data-dot]') && !card10.textContent.includes('✓ done'), 'interrupted agent: no alarm chips, no dot, not "done"')
+const job = document.querySelector('[data-agent="job:fixer:app-620-abc-conflict-1.job.log"]')
+check(job.querySelector('[data-job-kind="conflict"]')?.textContent === 'conflict' && job.querySelector('[data-job-started]')?.textContent === 'started 12m ago', `job card: kind + started ago (${job.querySelector('[data-job-started]')?.textContent})`)
+check(job.textContent.includes('PR #620 · conflict') && job.querySelector('[data-last]')?.textContent === '› agent running' && job.querySelector('[data-job-source]')?.textContent === 'PR fixer', 'job card: PR # + kind title, last log line, source label')
+check(job.getAttribute('data-state') === 'waiting' && !job.querySelector('[data-stale]'), 'job card: long wait, no alarm')
+calls.length = 0
+await click(job.querySelector('[data-pr-link]'))
+check(calls.some(c => c[0] === 'open' && c[1] === 'https://github.com/o/r/pull/620') && !document.querySelector('[data-agent-drawer]'), 'PR chip opens the PR (not the drawer)')
+const card13 = document.querySelector('[data-agent="d13:0"]')
+check(card13.getAttribute('data-state') === 'superseded' && card13.style.opacity === '0.62' && (card13.style.borderLeft.includes('139, 143, 152') || card13.style.borderLeft.includes('8b8f98')), 'superseded card: gray edge, muted, in Done')
+check(card13.querySelector('[data-superseded]')?.textContent === 'superseded · PR #621 merged' && !card13.querySelector('[data-interrupted]') && !card13.textContent.includes('✓ done'), `superseded chip names the PR (${card13.querySelector('[data-superseded]')?.textContent})`)
 check(card1.querySelector('[data-earlier-count]')?.textContent === '+2 earlier' && !card2.querySelector('[data-earlier-count]'), 'card says how many earlier runs it has')
 await click(document.querySelector('[data-agent="d1:0"]'))
 const dr = document.querySelector('[data-agent-drawer="d1:0"]')
@@ -268,8 +291,8 @@ check([...dr.querySelectorAll('[data-action]')].map(e => e.textContent).join('|'
 check(dr.querySelector('[data-readonly-note]')?.textContent === 'Read-only. To steer or stop this agent, go back to the chat that started it.', 'drawer says it is read-only')
 check(![...dr.querySelectorAll('button')].some(b => /stop|cancel|steer|kill/i.test(b.textContent)), 'drawer has no stop/steer controls')
 const er = [...dr.querySelectorAll('[data-earlier-runs] [data-earlier-run]')]
-check(er.map(e => `${e.getAttribute('data-earlier-run')}=${e.getAttribute('data-state')}`).join() === 'd8:0=interrupted,d6:0=finished', `drawer: Earlier runs, newest first (${er.map(e => e.getAttribute('data-earlier-run'))})`)
-check(er[0]?.textContent.includes('12-04 13:02') && er[0].textContent.includes('interrupted') && er[0].textContent.includes('last step: Self review') && er[1]?.textContent.includes('done'), `drawer: earlier run = start time, state, last step (${er[0]?.textContent})`)
+check(er.map(e => `${e.getAttribute('data-earlier-run')}=${e.getAttribute('data-state')}`).join() === 'd8:0=superseded,d6:0=finished', `drawer: Earlier runs, newest first (${er.map(e => e.getAttribute('data-earlier-run'))})`)
+check(er[0]?.textContent.includes('12-04 13:02') && er[0].textContent.includes('superseded') && er[0].textContent.includes('last step: Self review') && er[1]?.textContent.includes('done'), `drawer: earlier run = start time, state, last step (${er[0]?.textContent})`)
 await act(async () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' })))
 await flush()
 await click(card7)
@@ -280,6 +303,20 @@ await flush()
 await click(card10)
 const dr10 = document.querySelector('[data-agent-drawer="d10:0"]')
 check(dr10.querySelector('[data-state-chip="interrupted"]')?.textContent === 'interrupted · last activity 52m ago' && dr10.querySelector('[data-interrupted-note]') && !dr10.querySelector('[data-thresholds]'), 'drawer: interrupted state chip + explanation, no idle thresholds')
+await act(async () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' })))
+await flush()
+await click(job)
+const djob = document.querySelector('[data-agent-drawer="job:fixer:app-620-abc-conflict-1.job.log"]')
+check(djob?.querySelector('[data-job-info]')?.textContent.includes('PR fixer · conflict job · started 12m ago') && djob.querySelector('[data-job-info]').textContent.includes('Status: #620: agent running') && djob.textContent.includes('app-620-abc-conflict-1.job.log'), 'job drawer: source, kind, status, log file')
+check(djob.textContent.includes('step set by the PR fixer source') && djob.textContent.includes('Recent log lines') && [...djob.querySelectorAll('[data-action]')].map(e => e.textContent).join('|') === '13:10agent running|13:00preparing clone + deps', 'job drawer: step source + recent log lines newest first')
+calls.length = 0
+await click(djob.querySelector('[data-open-pr]'))
+check(calls.some(c => c[0] === 'open' && c[1] === 'https://github.com/o/r/pull/620'), 'job drawer: Open PR')
+await act(async () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' })))
+await flush()
+await click(card13)
+const d13 = document.querySelector('[data-agent-drawer="d13:0"]')
+check(d13?.querySelector('[data-state-chip="superseded"]')?.textContent === 'superseded · PR #621 merged' && d13.querySelector('[data-superseded-note]') && !d13.querySelector('[data-interrupted-note]'), 'superseded drawer: state chip + note')
 await act(async () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' })))
 await flush()
 await click(document.querySelector('[data-flow-tab="rev"]'))
@@ -295,6 +332,10 @@ check(thr('ci') === 'quiet 40m · stuck 1h 15m' && thr('coding') === 'quiet 15m 
 check(fp.querySelector('[data-flow="rev"] [data-step-thresholds="reading"]')?.textContent === 'quiet 15m · stuck 45m', 'flows panel: steps without their own use the globals')
 check(fp.querySelector('[data-global-thresholds]')?.textContent.includes('quiet after 15m · stuck after 45m'), 'flows panel: global thresholds')
 check(fp.querySelector('[data-flow-errors]')?.textContent.includes('quiet_after (30) must be less than stuck_after (30)'), 'flows panel: threshold config errors')
+check([...fp.querySelectorAll('[data-job-source-row]')].map(e => e.getAttribute('data-job-source-row')).join() === 'fixer,gone' && fp.querySelector('[data-source-counts="fixer"]')?.textContent === '1 running · 3 recent', 'flows panel lists job sources with counts')
+check(fp.querySelector('[data-job-source-row="fixer"]').textContent.includes('/home/u/fixer/results/*.job.log') && fp.querySelector('[data-job-source-row="fixer"]').textContent.includes('running → fixing'), 'flows panel: source folder, pattern, step')
+check(fp.querySelector('[data-source-error="gone"]')?.textContent === 'folder not found: /nowhere' && fp.querySelector('[data-source-errors]')?.textContent.includes("bad log_regex"), 'flows panel: per-source errors + config errors')
+check(fp.querySelector('[data-pr-lookup="gh"]')?.textContent.startsWith('PR lookups: gh'), 'flows panel: PR lookup mode')
 await click(byText('button', 'Copy as JSON'))
 const cj = JSON.parse(copied.at(-1) || '[]')
 const cjStep = (f, id) => cj.find(x => x.id === f)?.stages.find(x => x.id === id)
@@ -311,17 +352,17 @@ await click(byText('button', 'Refresh'))
 check(document.querySelector('[data-agents-empty]')?.textContent.includes('No agents running'), 'empty state: No agents running')
 check(text().includes('0 agents running'), 'header with zero agents')
 state.agentsFail = true
-state.version = '0.4.0'
+state.version = '0.5.0'
 storage.delete('seenVersion') // an upgrader from 0.1.0 never stored one
 await act(async () => root.unmount())
 const root2 = createRoot(document.getElementById('root'))
 await act(async () => root2.render(page.render()))
 await flush()
 check(document.querySelector('[data-agents-error]')?.textContent.includes("Couldn't load agents: transcripts unreadable"), 'error state when /agents fails')
-check(document.querySelector('[data-panel-update]')?.textContent.includes('0.4.0'), 'panel update note when the gateway is newer')
-check(document.querySelector('[data-whats-new]')?.textContent.includes('0.3.1') && document.querySelector('[data-whats-new]').textContent.includes('interrupted'), "What's new banner for upgraders")
+check(document.querySelector('[data-panel-update]')?.textContent.includes('0.5.0'), 'panel update note when the gateway is newer')
+check(document.querySelector('[data-whats-new]')?.textContent.includes('0.4.0') && document.querySelector('[data-whats-new]').textContent.includes('superseded') && document.querySelector('[data-whats-new]').textContent.includes('job_sources'), "What's new banner for upgraders")
 await click(byText('button', 'Dismiss'))
-check(!document.querySelector('[data-whats-new]') && storage.get('seenVersion') === '0.3.1', "What's new dismissed (remembered)")
+check(!document.querySelector('[data-whats-new]') && storage.get('seenVersion') === '0.4.0', "What's new dismissed (remembered)")
 
 // badges switched off in settings
 state.agentsFail = false
@@ -329,7 +370,7 @@ state.noAgents = false
 await click(document.querySelector('[data-tab="board"]'))
 await act(async () => agentTimers()[0].fn())
 await flush()
-check(document.querySelectorAll('[data-agent-badge]').length === 5, 'badges render on the Board after the Agents tab')
+check(document.querySelectorAll('[data-agent-badge]').length === 7, 'badges render on the Board after the Agents tab')
 state.dupes = true
 await act(async () => agentTimers()[0].fn())
 await flush()

@@ -11,7 +11,10 @@ child (``<hermes_home>/cache/delegation/live/<delegation_id>/manifest.json`` +
 
 A run Hermes still lists as ``running`` but that can't be alive any more (the app or gateway restarted
 mid-run, see ``is_interrupted``) is shown gray as *interrupted*, never as stuck. Runs are grouped by
-card key and the newest one wins; the others are listed as its ``earlier_runs``.
+card key and the newest one wins (a running one always does); the others are listed as its
+``earlier_runs``. An interrupted run that is its card's newest is *superseded* (gray, in Done) once the
+card's PR is open or merged (``pr_lookup``). Jobs from configured file sources (``job_sources``, see
+workboard_sources) join the same cards; a PR's title names its card.
 
 Only tool-call one-liners (already credential-redacted by Hermes) leave this
 module; assistant text, thinking, results and summaries never do. Stdlib only.
@@ -31,8 +34,10 @@ from pathlib import Path
 
 try:
     from . import workboard_core as core
+    from . import workboard_sources as sources
 except ImportError:  # loaded standalone (tests, the panel backend)
     import workboard_core as core
+    import workboard_sources as sources
 
 DEFAULT_KEY_REGEX = r"[A-Z][A-Z0-9]+-\d+"
 DEFAULT_QUIET_MIN = 15  # idle this long: yellow "quiet"
@@ -362,7 +367,7 @@ def parse_log(path: Path) -> dict:
     for line in head.splitlines()[:8]:
         if line.startswith("started: "):
             started = _local(line[9:].strip())
-    events, final, pr, pr_result = [], None, None, None
+    events, final, pr, pr_result, repos = [], None, None, None, {}
     day = mtime.date()
     raw = []
     for line in tail.splitlines():
@@ -392,6 +397,7 @@ def parse_log(path: Path) -> dict:
                 if fm:
                     final = fm[1]
         if role in ("tool", "result"):  # newest mention wins; a tool call beats a result line
+            repos.update(sources.repos_in(text))
             for rx in PR_RES:
                 pm = rx.search(text)
                 if pm:
@@ -401,7 +407,7 @@ def parse_log(path: Path) -> dict:
                         pr_result = pm[1]
                     break
     return {"started": started, "mtime": mtime, "events": events, "final": final, "pr": pr or pr_result,
-            "last_role": stamped[-1][1] if stamped else None}
+            "last_role": stamped[-1][1] if stamped else None, "pr_repos": repos}
 
 
 # ---------------------------------------------------------------- liveness
@@ -556,12 +562,14 @@ def long_wait(cmd: str) -> tuple[bool, int | None]:
     return False, None
 
 
-def classify(idle_s: float, quiet: int | None, stuck: int | None, last_tool: str | None, in_progress: bool) -> str:
+def classify(idle_s: float, quiet: int | None, stuck: int | None, last_tool: str | None, in_progress: bool,
+             wait: tuple | None = None) -> str:
     """'active' | 'waiting' | 'quiet' | 'stuck' for a running agent idle ``idle_s`` seconds.
     A tool call still running that is a known long wait is 'waiting' for its declared duration
     (forever when unbounded); past that, only the overrun counts toward quiet/stuck.
-    quiet/stuck None = that alarm never fires in this step."""
-    waiting, secs = long_wait(last_tool or "") if in_progress else (False, None)
+    quiet/stuck None = that alarm never fires in this step. ``wait`` = (waiting, seconds) decided by the
+    caller (file job sources) instead of the tool-call patterns."""
+    waiting, secs = wait if wait is not None else long_wait(last_tool or "") if in_progress else (False, None)
     if waiting:
         if secs is None or idle_s < secs:
             return "waiting"
@@ -703,7 +711,7 @@ def _agent(deleg: str, manifest: dict, task: dict, ctx: dict) -> dict | None:
     log = ctx["root"] / deleg / f"task-{idx}.log"  # never trust the manifest's absolute path
     now: datetime = ctx["now"]
     info = parse_log(log) if log.is_file() else {"started": None, "mtime": None, "events": [], "final": None,
-                                                  "pr": None, "last_role": None}
+                                                  "pr": None, "last_role": None, "pr_repos": {}}
     started = info["started"] or _local(manifest.get("started")) or info["mtime"] or now
     last = info["mtime"] or started
     status = str(task.get("status") or "running")
@@ -729,7 +737,7 @@ def _agent(deleg: str, manifest: dict, task: dict, ctx: dict) -> dict | None:
     rep_t = ctx["stages"]["by_task"].get(tid)
     key, key_source = resolve_key(goal, ctx["key_rx"], ctx["hints"], ctx["known"], _reported_key(rep_t, ctx["key_rx"]))
     if key_source == "pr" and tid in ctx.get("pr_link", {}):
-        key, key_source = ctx["pr_link"][tid], "pr-link"
+        key, key_source = ctx["pr_link"][tid]  # (card key, 'pr-title' | 'pr-link')
     flow = match_flow(key, ctx["flows"])
     ids = [s["id"] for s in flow["stages"]]
     tools = [e for e in info["events"] if e["role"] == "tool"]
@@ -784,7 +792,8 @@ def _agent(deleg: str, manifest: dict, task: dict, ctx: dict) -> dict | None:
         "timeline": [{"id": s["id"], "label": s["label"], "state": "done" if i < cur else "current" if i == cur else "todo"}
                      for i, s in enumerate(flow["stages"])],
         "failed": finished and not interrupted and status not in ("completed",),
-        "earlier_runs": [],
+        "earlier_runs": [], "pr_url": None, "job": None, "superseded": False, "superseded_by": None,
+        "_repos": info["pr_repos"],
     }
 
 
@@ -802,9 +811,20 @@ def known_keys(entries: list, stages: dict, rx: re.Pattern) -> dict[str, set]:
     return out
 
 
-def group_runs(runs: list[dict]) -> list[dict]:
-    """One entry per card key: the newest (by start) run that isn't interrupted, else the newest
-    overall; the rest become its ``earlier_runs`` (newest first). Runs without a card key stay apart."""
+def _supersede(a: dict, why: str) -> None:
+    """Gray an interrupted run that no longer matters (its card's PR is open or merged): flow's last step."""
+    a["state"], a["superseded"], a["superseded_by"] = "superseded", True, why
+    tl = a["timeline"]
+    a["stage"], a["stage_label"] = tl[-1]["id"], tl[-1]["label"]
+    a["timeline"] = [dict(t, state="done" if i < len(tl) - 1 else "current") for i, t in enumerate(tl)]
+
+
+def group_runs(runs: list[dict], card_pr=None) -> list[dict]:
+    """One entry per card key: the newest (by start) run that is still running, else the newest run. The
+    rest become its ``earlier_runs`` (newest first; an interrupted one there is 'superseded': a newer run
+    exists). A newest run that is interrupted stays on its card so real stopped work stands out, unless
+    ``card_pr(key, runs)`` names an open or merged PR for the card: then it is superseded (gray, last step).
+    Runs without a card key stay apart."""
     groups: dict[str, list[dict]] = {}
     out = []
     for a in runs:
@@ -812,15 +832,78 @@ def group_runs(runs: list[dict]) -> list[dict]:
             groups.setdefault(a["key"], []).append(a)
         else:
             out.append(a)
-    for runs_k in groups.values():
+    for key, runs_k in groups.items():
         runs_k.sort(key=lambda a: a["started"], reverse=True)
-        main = next((a for a in runs_k if not a["interrupted"]), runs_k[0])
-        main["earlier_runs"] = [{"id": a["id"], "started": a["started"], "state": a["state"], "status": a["status"],
+        main = next((a for a in runs_k if not a["finished"]), runs_k[0])
+        if main["interrupted"] and card_pr is not None:
+            why = card_pr(key, runs_k)
+            if why:
+                _supersede(main, why)
+        main["earlier_runs"] = [{"id": a["id"], "started": a["started"], "status": a["status"],
+                                 "state": "superseded" if a["interrupted"] else a["state"],
                                  "stage": a["stage"], "stage_label": a["stage_label"], "finished_at": a["finished_at"],
-                                 "last_activity": a["last_activity"], "running_min": a["running_min"]}
+                                 "last_activity": a["last_activity"], "running_min": a["running_min"],
+                                 "job": (a.get("job") or {}).get("kind_label")}
                                 for a in runs_k if a is not main][:MAX_EARLIER_RUNS]
         out.append(main)
     return out
+
+
+def _job_run(src: dict, j: dict, key: str, key_source: str, pr_url: str | None, ctx: dict) -> dict | None:
+    """A file-source job as a card, same shape as a transcript run. Running jobs sit in the source's
+    ``stage``; finished ones in the flow's last step; interrupted ones stay in the source's step, gray."""
+    now: datetime = ctx["now"]
+    flow = match_flow(key, ctx["flows"])
+    ids = [s["id"] for s in flow["stages"]]
+    status = j["state"]
+    finished = status != "running"
+    interrupted = status == "interrupted"
+    started, last = j["started"], j["mtime"]
+    idle_s = max(0.0, (now - last).total_seconds())
+    done_at = last if finished else None
+    if finished and (now - last).total_seconds() > ctx["finished_h"] * 3600:
+        return None
+    want = src["stage"] or flow["start"]
+    if want not in ids and flow["id"] != FALLBACK_FLOW["id"]:  # unkeyed jobs land in Other agents: no error
+        ctx["source_errors"].append(f"job source '{src['id']}': step '{want}' isn't in the '{flow['label']}' flow; "
+                                    f"jobs there use '{flow['start']}'")
+    if want not in ids:
+        want = flow["start"]
+    stage = ids[-1] if finished and not interrupted else want
+    cur = ids.index(stage)
+    stp = flow["stages"][cur]
+    text = j["last"] or ""
+    wait = (False, None)
+    if src["long_wait_regex"] is not None and src["long_wait_regex"].search(text):
+        wait = (True, src["long_wait_minutes"] * 60 if src["long_wait_minutes"] else None)
+    if interrupted:
+        state = "interrupted"
+    elif finished:
+        state = "finished"
+    else:
+        state = classify(idle_s, stp["quiet_after"], stp["stuck_after"], text, True, wait=wait)
+    end = done_at or now
+    pr = j["pr"]
+    return {
+        "id": f"job:{src['id']}:{j['log']}"[:200], "delegation_id": "", "index": -1, "key": key, "key_source": key_source,
+        "keyed": key_source != "none", "title": f"PR #{pr} · {j['kind_label']}",
+        "goal": f"{src['label']}: {j['kind_label']} job on PR #{pr} ({j['log']})"[:500],
+        "status": status, "finished": finished, "interrupted": interrupted, "flow": flow["id"], "flow_label": flow["label"],
+        "stage": stage, "stage_label": stp["label"], "stage_source": "source", "note": "",
+        "started": started.isoformat(timespec="seconds"), "last_activity": last.isoformat(timespec="seconds"),
+        "finished_at": done_at.isoformat(timespec="seconds") if done_at else None,
+        "running_min": _fmt_min((end - started).total_seconds()), "stage_min": _fmt_min((end - started).total_seconds()),
+        "idle_min": _fmt_min(idle_s), "state": state, "stale": state == "stuck", "quiet": state == "quiet",
+        "waiting": state == "waiting", "quiet_after": stp["quiet_after"], "stuck_after": stp["stuck_after"],
+        "ci": False, "pr": f"#{pr}", "pr_url": pr_url, "last_action": text or None,
+        "actions": [{"at": s["at"].isoformat(timespec="seconds"), "text": s["text"]} for s in reversed(j["steps"][-RECENT_ACTIONS:])],
+        "timeline": [{"id": s["id"], "label": s["label"], "state": "done" if i < cur else "current" if i == cur else "todo"}
+                     for i, s in enumerate(flow["stages"])],
+        "failed": status == "failed", "earlier_runs": [], "superseded": False, "superseded_by": None,
+        "job": {"source": src["id"], "source_label": src["label"], "kind": j["kind"], "kind_label": j["kind_label"],
+                "log": j["log"], "status_text": j["status_text"]},
+        "_repos": {}, "_repo": src["repo"],
+    }
 
 
 def agents(now: datetime | None = None) -> dict:
@@ -832,7 +915,9 @@ def agents(now: datetime | None = None) -> dict:
     in_proc = _in_process()
     ctx = {"root": root, "now": now or datetime.now(), "flows": fl, "key_rx": key_regex(), "stages": load_stages(),
            "finished_h": finished_hours(), "dead_h": dead_hours(), "hints": key_hints(flow_errors),
-           "live": live_subagents() if in_proc else None, "proc_start": process_start_time() if in_proc else None}
+           "live": live_subagents() if in_proc else None, "proc_start": process_start_time() if in_proc else None,
+           "source_errors": []}
+    srcs = sources.job_sources(ctx["source_errors"])
     entries, errors = [], []
     try:
         dirs = [d for d in root.iterdir() if d.is_dir()] if root.is_dir() else []
@@ -863,17 +948,113 @@ def agents(now: datetime | None = None) -> dict:
         if a:
             runs.append(a)
             again[a["id"]] = (deleg, manifest, task)
-    # A run known only by '#<PR>' joins the card of the one keyed run that worked on that PR.
+    # File job sources: read every folder now (cheap, local); cards are built once their keys are known.
+    if srcs:
+        ctx["held_locks"] = sources.held_locks()
+        ctx["cmdlines"] = sources._cmdlines() if any(s["process_pattern"] for s in srcs) else None
+    collected = []
+    for s in srcs:
+        try:
+            got = sources.collect_jobs(s, ctx)
+        except Exception as e:  # one broken source never hides the others
+            got = {"jobs": [], "running_prs": [], "error": f"{type(e).__name__}: {e}"}
+        if got["error"]:
+            ctx["source_errors"].append(f"job source '{s['id']}': {got['error']}")
+        collected.append((s, got))
+    # Keyed runs per PR (for '#<PR>' runs and jobs), and which repo each PR number lives in.
     by_pr: dict[str, set] = {}
+    seen_repos: dict[str, set] = {}
     for a in runs:
         if a["pr"] and a["key_source"] in ("reported", "hint", "regex"):
             by_pr.setdefault(a["pr"], set()).add(a["key"])
-    ctx["pr_link"] = {a["id"]: next(iter(by_pr[a["key"]])) for a in runs
-                      if a["key_source"] == "pr" and len(by_pr.get(a["key"]) or ()) == 1}
+        for n, r in a["_repos"].items():
+            seen_repos.setdefault(n, set()).add(r)
+    fallback_repo = sources.pr_repo_setting()
+
+    def repo_of(num: str, a: dict | None = None, src_repo: str | None = None) -> str | None:
+        own = (a or {}).get("_repos", {}).get(num)
+        known = seen_repos.get(num) or set()
+        return own or src_repo or (next(iter(known)) if len(known) == 1 else None) or fallback_repo
+
+    # PR lookups (cached, background), most important first: running jobs, '#<PR>' runs, runs on cards whose
+    # newest run may be dead, then finished jobs.
+    dead_keys = {a["key"] for a in runs if a["interrupted"]}
+    refs: list[tuple[str, str]] = []
+    for s, got in collected:
+        refs += [(repo_of(j["pr"], None, s["repo"]), j["pr"]) for j in got["jobs"] if j["state"] == "running"]
+    refs += [(repo_of(a["pr"][1:], a), a["pr"][1:]) for a in runs if a["pr"] and a["key_source"] == "pr"]
+    refs += [(repo_of(a["pr"][1:], a), a["pr"][1:]) for a in runs if a["pr"] and a["key"] in dead_keys]
+    for s, got in collected:
+        refs += [(repo_of(j["pr"], None, s["repo"]), j["pr"]) for j in got["jobs"]]
+    refs = [r for r in refs if r[0]]
+    pr_info = sources.lookup_prs(refs) if refs else {}
+
+    def info_for(num: str, repo: str | None) -> dict | None:
+        rec = pr_info.get(f"{repo}#{num}") if repo else None
+        return rec if rec and rec.get("state") else None
+
+    def title_key(rec: dict | None) -> str | None:
+        m = ctx["key_rx"].search((rec or {}).get("title") or "")
+        return m.group(0) if m else None
+
+    def link(pr: str, rec: dict | None) -> tuple[str, str] | None:
+        """The card a '#<PR>' run or job belongs to: the key in the PR's title, else the one keyed run on that PR."""
+        tk = title_key(rec)
+        if tk:
+            return tk, "pr-title"
+        if len(by_pr.get(pr) or ()) == 1:
+            return next(iter(by_pr[pr])), "pr-link"
+        return None
+
+    ctx["pr_link"] = {}
+    for a in runs:
+        if a["key_source"] == "pr":
+            hit = link(a["key"], info_for(a["key"][1:], repo_of(a["key"][1:], a)))
+            if hit:
+                ctx["pr_link"][a["id"]] = hit
     for i, a in enumerate(runs):
         if a["id"] in ctx["pr_link"]:
             runs[i] = _agent(*again[a["id"]], ctx) or a
-    out = group_runs(runs)
+    for a in runs:
+        if a["pr"]:
+            r = repo_of(a["pr"][1:], a)
+            rec = info_for(a["pr"][1:], r)
+            a["pr_url"] = (rec or {}).get("url") or (f"https://github.com/{r}/pull/{a['pr'][1:]}" if r else None)
+    jobs, src_status = [], []
+    for s, got in collected:
+        n_run = 0
+        for j in got["jobs"]:
+            r = repo_of(j["pr"], None, s["repo"])
+            rec = info_for(j["pr"], r)
+            key, ks = link(f"#{j['pr']}", rec) or (f"#{j['pr']}", "pr")
+            url = (rec or {}).get("url") or (f"https://github.com/{r}/pull/{j['pr']}" if r else None)
+            try:
+                jr = _job_run(s, j, key, ks, url, ctx)
+            except Exception as e:  # noqa: BLE001
+                ctx["source_errors"].append(f"job source '{s['id']}': {j.get('log')}: {type(e).__name__}")
+                continue
+            if jr:
+                jobs.append(jr)
+                n_run += not jr["finished"]
+        src_status.append({**sources.public_source(s), "running": n_run, "jobs": len(got["jobs"]), "error": got["error"]})
+    all_runs = runs + jobs
+
+    def card_pr(key: str, runs_k: list[dict]) -> str | None:
+        """'PR #N open|merged' when the card has an open or merged PR (closed-unmerged doesn't count)."""
+        for a in runs_k:
+            if not a["pr"]:
+                continue
+            num = a["pr"][1:]
+            rec = info_for(num, repo_of(num, a, a.get("_repo")))
+            if not rec or rec["state"] not in ("OPEN", "MERGED"):
+                continue
+            tk = title_key(rec)
+            if tk == key or key == a["pr"] or (tk is None and (by_pr.get(a["pr"]) or {key}) <= {key}):
+                return f"PR {a['pr']} {rec['state'].lower()}"
+        return None
+
+    out = group_runs(all_runs, card_pr)
+    out = [{k: v for k, v in a.items() if not k.startswith("_")} for a in out]
     out.sort(key=lambda a: (a["finished"], a["started"]))
     return {
         "enabled": agents_enabled(), "badges": badges_enabled(), "poll_seconds": poll_seconds(),
@@ -882,12 +1063,16 @@ def agents(now: datetime | None = None) -> dict:
         "finished_hours": ctx["finished_h"], "dead_hours": ctx["dead_h"],
         "liveness": "registry" if ctx["live"] is not None else "start-time" if in_proc else "dead-hours",
         "flows": [public_flow(f) for f in fl], "flow_errors": flow_errors,
+        "job_sources": src_status, "source_errors": list(dict.fromkeys(ctx["source_errors"]))[:20],
+        "pr_lookup": sources.pr_lookup_mode(),
         "agents": out,
-        # Every run that is really running (an older run hidden behind a newer one still counts); interrupted never.
-        "running": sum(1 for a in runs if not a["finished"]),
+        # Every run that is really running (an older run hidden behind a newer one still counts, and so do
+        # file-source jobs); interrupted never.
+        "running": sum(1 for a in all_runs if not a["finished"]),
+        "jobs_running": sum(1 for a in jobs if not a["finished"]),
         # Only red (stuck) and failed agents need a look; quiet (yellow) ones are counted apart, interrupted never.
         "need_look": sum(1 for a in out if a["stale"] or a["failed"]),
         "quiet_count": sum(1 for a in out if a["quiet"]),
-        "interrupted_count": sum(1 for a in out if a["interrupted"]),
+        "interrupted_count": sum(1 for a in out if a["interrupted"] and not a["superseded"]),
         "errors": errors[:20], "fetched_at": core._iso_now(),
     }

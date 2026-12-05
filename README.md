@@ -21,6 +21,9 @@ it stands without opening Jira.
   `🤖 Self review · 45m` (yellow when it's gone quiet, red when it looks
   stuck, gray `interrupted` when it died with a restart, "agent finished"
   after). Only the card's newest run counts.
+- **External jobs on the board.** Jobs that run outside Hermes's delegation
+  (a bot that fixes PR comments, a CI babysitter...) and leave files behind
+  can show as cards too, in the step you choose. [More below](#file-job-sources).
 - **Asana** tasks assigned to you, sorted by due date, under both views
   (optional, collapsible).
 - **Ticket drawer.** Click a card for the description, subtasks and comments,
@@ -68,6 +71,9 @@ update the page.
 | Card key pattern | `[A-Z][A-Z0-9]+-\d+` | Regex that finds the ticket key in an agent's task |
 | Key hints (resumed agents) | `\bresume-(\d+)`, `\bwt-(\d+)` | `key_hints`: regexes that find a card number in a task without a key ([below](#resumed-agents-and-earlier-runs)) |
 | Treat silent "running" agents as interrupted after (hours) | 6 | `agent_dead_hours`; 0 = off ([below](#interrupted-runs)) |
+| PR lookups | `off` | `pr_lookup`: `gh` = read PR state and title with the GitHub CLI ([below](#pr-lookups-and-superseded-runs)) |
+| PR repository (owner/repo) | empty | `pr_repo`: for PR numbers seen without their repository |
+| File job sources | empty = off | `job_sources`: external jobs read from files ([below](#file-job-sources)) |
 
 Tokens are stored by Hermes as secrets (in `.env`), never shown to the page or
 the model.
@@ -265,9 +271,12 @@ files"*. The card key is found, in this order:
 5. else a short title (not a card key; such agents are never grouped).
 
 Agents with the same card key are grouped: the card, its badge and the
-Agents tab show the newest run that wasn't interrupted (else the newest), and
-its details list **Earlier runs** with start time, state and last step.
+Agents tab show the newest run that is still running, else the newest run,
+and its details list **Earlier runs** with start time, state and last step
+(an interrupted earlier run shows as `superseded`: a newer run took over).
 "N agents running" still counts every run that is really running.
+With PR lookups on, a `#<PR>` run joins the card named in the PR's title
+before rule 4's guess (*"ABC-2205: inbound ping"* → `ABC-2205`).
 
 Example `key_hints` (Settings or `hermes config set
 plugins.entries.workboard.settings.key_hints '<json>'`):
@@ -276,17 +285,141 @@ plugins.entries.workboard.settings.key_hints '<json>'`):
 ["\\bresume-(\\d+)", "\\bwt-(\\d+)", "tickets/([a-z]+-\\d+)"]
 ```
 
+### PR lookups and superseded runs
+
+An interrupted run should only stand out while it's the real state of the
+work. It steps aside (gray `superseded`) when:
+
+1. **a newer run exists for the same card**, running or finished: it is one
+   of that run's **Earlier runs**, or
+2. **the card's PR is open or merged**: the run moves to the flow's last step
+   (Done), gray, as `superseded · PR #620 open`. It never counts as
+   interrupted or "need a look".
+
+It stays a gray `interrupted` card only when it's the card's latest run and
+no open or merged PR exists (closed without merging doesn't count).
+
+Rule 2 needs PR lookups: set **PR lookups** (`pr_lookup`) to `gh`. Workboard
+then runs `gh pr view <n> --repo <owner/repo> --json state,title,url`
+(read-only, your existing `gh` login, 6-second timeout) in a background
+thread and caches the answer in its data folder (5 minutes for open PRs, an
+hour for merged or closed ones, a minute after a failure), so the page never
+waits on GitHub and a failure just means "unknown". The repository comes
+from PR links (`github.com/<owner>/<repo>/pull/<n>`) and `gh ... --repo` in
+the agents' transcripts, a job source's `repo`, else **PR repository**
+(`pr_repo`). The card's PR is one whose title has the card's key, or one
+with no key in its title that only this card's agents worked on. The PR
+chip on a card opens the PR.
+
+```bash
+hermes config set plugins.entries.workboard.settings.pr_lookup gh
+hermes config set plugins.entries.workboard.settings.pr_repo acme/app   # optional
+```
+
+### File job sources
+
+Some work runs outside Hermes's delegation: a script that picks up PR review
+comments and runs an agent in its own clone, a nightly job, a CI babysitter.
+If such jobs leave files in a folder, Workboard can show them as cards:
+**PR #N**, the job kind, `started 12m ago`, the last log line, and a link to
+the PR. Running jobs sit in the step you name and count in "N agents
+running"; finished ones go to Done (red when their result says they failed);
+a job that died without finishing is gray `interrupted`. They get the same
+quiet/stuck alarms, grouping (newest run per card, earlier runs in the
+details) and PR-title cards as agents. Read-only: Workboard only lists and
+reads files in the folder.
+
+What Workboard expects in the folder (every pattern is yours):
+
+- **a log per job** (required), whose file name carries the PR number and
+  optionally a kind and ids, e.g. `app-620-1a2b3c-review-17.job.log`. Lines
+  like `[14:02:11] cloning` are steps: the first one is the start time, the
+  last one is what the card shows.
+- **a lock per running job** (optional), e.g. `app-stack-620.lock`. By
+  default a lock counts only while a process **holds** it (`flock`/`fcntl`,
+  read from `/proc/locks` on Linux without touching it), so lock files left
+  behind don't look like running jobs. `"lock_check": "exists"` treats the
+  file's existence as running instead.
+- **a one-line status per running job** (optional), e.g. `#620: agent
+  running`. A `#<n>` in it names the PR (handy when the lock is named after
+  something else).
+- **a result per finished job** (optional), e.g. `<log name>.result`: JSON
+  with `rc`/`exit_code` (0 = done, else failed) or `ok`.
+
+Add the source in **Settings → Plugins → Workboard → File job sources** (a
+JSON list; YAML text works too) or from a terminal:
+
+```json
+[
+  {
+    "id": "pr-fixer",
+    "label": "PR fixer",
+    "dir": "~/pr-fixer/results",
+    "log_glob": "*.job.log",
+    "log_regex": "^app-(?P<pr>\\d+)-(?P<head>[0-9a-f]+)-(?P<kind>[a-z-]+?)-(?P<id>\\w+)\\.job\\.log$",
+    "lock_glob": "app-stack-*.lock",
+    "status_glob": "app-stack-*.status",
+    "result_file": "{base}.result",
+    "kind_labels": {"develop-a": "develop", "develop-b": "develop"},
+    "stage": "fixing",
+    "done_words": ["done", "stopped"],
+    "process_pattern": "fixer\\.py .*{pr}",
+    "skip_regex": "^cmd:",
+    "long_wait_regex": "^agent running",
+    "long_wait_minutes": 120,
+    "repo": "acme/app"
+  }
+]
+```
+
+| Field | Default | |
+|---|---|---|
+| `id`, `label` | (id required) | lowercase id; label shown on cards and in ⚙ Flows |
+| `dir` | (required) | the folder; `~` and `$VARS` are expanded |
+| `log_glob` | (required) | file pattern of the job logs (no folders) |
+| `log_regex` | (required) | regex on a log's file name; named group `pr` required, `kind`, `head`, `id` optional |
+| `lock_glob` | none | lock files; the first number in the name is the PR unless the status says otherwise |
+| `lock_check` | `held` | `held` = someone holds the lock (Linux `/proc/locks`; elsewhere falls back to `exists`), `exists` = the file is there |
+| `status_glob` | none | one-line status files with the same name as their lock (`x.lock` + `x.status`) |
+| `pr_from` | `status` | where a running job's PR number comes from: `status` (`#620` in the status, else the lock name), `lock` (lock name only), `log` (only logs + `process_pattern`) |
+| `result_file` | none | result file of a finished job: `{base}` = log name minus the `log_glob` ending, `{log}`, or the `log_regex` groups (`{pr}`, `{kind}`...). With it, a job that isn't running and has no result = interrupted |
+| `done_words` / `fail_words` | `["done", "stopped"]` / none | words in the status or last log line that mean finished / failed (when there's no result file) |
+| `process_pattern` | none | regex matched against running processes' command lines; `{pr}` = the PR number (whole number). A match = running |
+| `stage` | the flow's start step | step id for running jobs (e.g. `fixing`) |
+| `kind_labels` | none | rename kinds (`develop-a` → `develop`) |
+| `step_regex` | `^\[(?P<time>\d\d:\d\d:\d\d)\]\s*(?P<text>.*)$` | what a step line looks like (group `text` required, `time` optional) |
+| `skip_regex` | none | step lines to ignore (e.g. echoed commands) |
+| `long_wait_regex`, `long_wait_minutes` | none | a last step matching this is a long wait (no quiet/stuck for that many minutes; forever without minutes) |
+| `repo` | none | `owner/repo` for PR lookups of this source's jobs |
+
+How a job is judged: the newest log for a PR is **running** when its lock is
+held (or exists, with `lock_check: exists`), its status has no done word
+(when there are no locks), or `process_pattern` matches a process. A lock
+that merely exists is treated as **interrupted** once the log has been silent
+longer than `agent_dead_hours`, or when `process_pattern` is set, no process
+matches and the log hasn't changed since the gateway started. Otherwise a job
+is finished: its result file decides done or failed, then `fail_words` /
+`done_words`; with a `result_file` configured and none written, it died
+(interrupted). Finished jobs stay for **Keep finished agents for** hours.
+
+**⚙ Flows** lists every source (folder, patterns, running / recent counts)
+with its errors: a missing folder or a bad regex shows there and never hides
+the other sources or the agents.
+
 **Split setup** (Desktop on one computer, gateway on another): the
-transcripts and the `agent_stage` store live on the gateway machine, which is
-where the panel's backend reads them, so the Agents tab shows the gateway's
-agents wherever the app runs.
+transcripts, the `agent_stage` store and job-source folders live on the
+gateway machine, which is where the panel's backend reads them, so the
+Agents tab shows the gateway's agents and jobs wherever the app runs.
 
 ## Updating
 
 Hermes checks installed plugins for updates daily; the Plugins tab then offers
 **Update** (or **Update all**). Your settings carry over, and new settings
 come with safe defaults. Auto-update never applies a release that adds tools
-(0.2.0 adds `agent_stage`), so that one needs your click. If Desktop runs on a
+(0.2.0 adds `agent_stage`), so that one needs your click. 0.4.0 adds
+settings (`pr_lookup`, `pr_repo`, `job_sources`), all off by default, so
+nothing changes until you set them; if auto-update doesn't pick it up, click
+Update. If Desktop runs on a
 different computer than the gateway, Update refreshes only the gateway's copy:
 run **Install from Git** with **Force reinstall** to update the page too (the
 page tells you with a "Panel update needed" note).
@@ -294,11 +427,15 @@ page tells you with a "Panel update needed" note).
 ## Privacy
 
 - Talks only to your Jira site and `app.asana.com`, with your own tokens.
+  With PR lookups on, it also runs your `gh` CLI (`gh pr view`, read-only);
+  gh's error output is never stored or shown.
 - Stores only the agent's notes and step reports, in
   `<hermes home>/plugin-data/workboard/` (`notes.json`, `stages.json`,
-  owner-only; step reports fade after 7 days).
-- The Agents tab reads Hermes's own local agent transcripts; nothing leaves
-  your machine.
+  `prs.json` for cached PR state/titles; owner-only; step reports and PR
+  entries fade after 7 days).
+- The Agents tab reads Hermes's own local agent transcripts and your job
+  source folders (file names, the first and last few KB of each log);
+  nothing leaves your machine.
 
 ## Development
 

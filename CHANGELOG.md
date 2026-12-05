@@ -2,6 +2,40 @@
 
 All notable changes to Workboard for Hermes. Newest on top.
 
+## 0.4.0 (2026-12-04)
+
+- **Dead runs step aside.** An interrupted run no longer lingers on its card
+  once the work went on: when a newer run exists for the same card (running
+  or finished) it's just an earlier run, labelled `superseded`; when it's the
+  card's latest run but the card's PR is **open or merged**, it moves to Done,
+  gray, as `superseded · PR #620 open`. It stays a gray `interrupted` card
+  only when it's the latest run and no open/merged PR exists (a PR closed
+  without merging doesn't count), so real stopped work still stands out. A
+  running run always wins its card, even over a newer dead one.
+- **PR titles name cards.** With PR lookups on, a run or job known only by
+  `#<PR>` joins the card whose key is in the PR's title (`ABC-2205: ...`),
+  which settles PRs that several agents touched. The PR chip links to the PR.
+- **PR lookups** (new setting `pr_lookup`: `off` | `gh`, default off): `gh pr
+  view <n> --repo <owner/repo> --json state,title,url` with a 6-second
+  timeout, in a background thread, cached in the plugin's data folder (5
+  minutes for open PRs, an hour for merged/closed, a minute after a failure).
+  A failed lookup just means "unknown"; the page never waits on GitHub. The
+  repository comes from PR links and `gh --repo` in the agents' transcripts,
+  else the new `pr_repo` setting.
+- **File job sources** (new setting `job_sources`, default empty = off):
+  external jobs that leave files in a folder (a lock while running, a
+  one-line status, a log per job), e.g. a bot that fixes PR review comments,
+  show as cards: `PR #N`, the job kind, `started 12m ago`, the last log line,
+  a link to the PR. Running jobs sit in the flow step the source names and
+  count in "N agents running"; finished ones go to Done (failed when their
+  result says so); a job that died (no lock held, no process, no result) is
+  gray `interrupted`. Locks are checked read-only (`/proc/locks` on Linux, or
+  just "the file exists"), plus an optional process pattern. Jobs get the
+  same quiet/stuck alarms, newest-run-per-card grouping and PR-title cards as
+  agents. **⚙ Flows** lists every source with its counts and errors; a broken
+  source never hides the others.
+- Header: superseded runs never count as interrupted.
+
 ## 0.3.1 (2026-12-04)
 
 - **Interrupted runs.** When the Hermes app or gateway restarts mid-run, Hermes
