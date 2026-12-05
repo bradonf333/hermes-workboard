@@ -184,15 +184,18 @@ def test_line_times_wrap_midnight(env, tmp_path):
 
 def test_pr_number_ignores_truncated_mentions(env):
     write_deleg(env.live, "deleg_a", [{"goal": "Build ABC-1", "idle": 0, "events": [
-        (5, "tool", "-> terminal(gh pr view 42 --json state)"),
-        (4, "result", "terminal ok: https://github.com/o/r/pull/5 …(+885 chars)")]}])
+        (5, "tool", "-> terminal(gh pr create --title x)"), (4, "result", "terminal ok: https://github.com/o/r/pull/42\n")]}])
     assert by_key(run(env))["ABC-1"]["pr"] == "#42"
     write_deleg(env.live, "deleg_b", [{"goal": "Build ABC-2", "idle": 0, "events": [
-        (4, "result", "terminal ok: https://github.com/o/r/pull/77\n")]}])
+        (5, "tool", "-> terminal(git push + 1 command)"),
+        (4, "result", 'terminal ok 5.7s: {"output": "https://github.com/o/r/pull/77", "exit_code": 0}')]}])
     assert by_key(run(env))["ABC-2"]["pr"] == "#77"
     write_deleg(env.live, "deleg_c", [{"goal": "Build ABC-3", "idle": 0, "events": [
-        (4, "result", "terminal ok: https://github.com/o/r/pull/61 …(+885 chars)")]}])
+        (5, "tool", "-> terminal(gh pr create --title x)"), (4, "result", "terminal ok: https://github.com/o/r/pull/61 …(+885 chars)")]}])
     assert by_key(run(env))["ABC-3"]["pr"] is None  # '61…' may be 618: don't guess
+    write_deleg(env.live, "deleg_d", [{"goal": "Tidy the flaky e2e", "idle": 0, "events": [  # unkeyed: transcript PR
+        (5, "tool", "-> terminal(gh pr view 42 --json state)"), (4, "result", "terminal ok: https://github.com/o/r/pull/5 …(+885 chars)")]}])
+    assert next(a for a in run(env)["agents"] if a["id"] == "deleg_d:0")["pr"] == "#42"
 
 
 # ---------------------------------------------------------------- keys + titles
@@ -1108,8 +1111,10 @@ def test_lookups_capped_per_refresh_most_important_first(env, monkeypatch):
 def test_pr_title_names_the_card_beating_ambiguous_inference(env, monkeypatch):
     started_at(env, monkeypatch, 15)
     write_deleg(env.live, "deleg_1", [
-        {"goal": "Build ABC-5 (5 pts): endpoint", "idle": 50, "events": [(50, "tool", "-> terminal(gh pr view 620 -R acme/app)")]},
-        {"goal": "Build ABC-6 (3 pts): stacked", "idle": 50, "events": [(50, "tool", "-> terminal(gh pr view 620 -R acme/app)")]}],
+        {"goal": "Build ABC-5 (5 pts): endpoint", "idle": 50, "events": [
+            (51, "tool", "-> terminal(gh pr create -R acme/app)"), (50, "result", "ok: https://github.com/acme/app/pull/620")]},
+        {"goal": "Build ABC-6 (3 pts): stacked", "idle": 50, "events": [  # both say they opened it: ambiguous
+            (51, "tool", "-> terminal(gh pr create -R acme/app)"), (50, "result", "ok: https://github.com/acme/app/pull/620")]}],
         started=NOW - timedelta(minutes=120))
     write_deleg(env.live, "deleg_2", [{"goal": "The app restarted. PR #620 is pushed; finish up.", "status": "completed", "idle": 5}],
                 started=NOW - timedelta(minutes=10), completed=NOW - timedelta(minutes=5))
@@ -1127,7 +1132,8 @@ def test_pr_title_names_the_card_beating_ambiguous_inference(env, monkeypatch):
 
 
 def test_title_link_wins_over_a_single_keyed_run(env, monkeypatch):
-    write_deleg(env.live, "deleg_1", [{"goal": "Build ABC-6", "idle": 50, "events": [(50, "tool", "-> terminal(gh pr view 620)")]}],
+    write_deleg(env.live, "deleg_1", [{"goal": "Build ABC-6", "idle": 50, "events": [
+        (51, "tool", "-> terminal(gh pr create --title x)"), (50, "result", "ok: https://github.com/o/r/pull/620")]}],
                 started=NOW - timedelta(minutes=120))
     write_deleg(env.live, "deleg_2", [{"goal": "Finish PR #620", "idle": 1}], started=NOW - timedelta(minutes=10))
     assert by_key(run(env))["ABC-6"]["id"] == "deleg_2:0"  # 0.3.1 inference
@@ -1170,7 +1176,16 @@ def test_dead_latest_run_superseded_when_its_pr_is_open_or_merged(env, monkeypat
 def test_pr_named_for_another_card_doesnt_supersede(env, monkeypatch):
     dead_run_on_pr(env, monkeypatch)
     gh_on(env, monkeypatch, {"620": ("OPEN", "XYZ-9: somebody else's")})
-    assert by_key(run(env))["ABC-1"]["state"] == "interrupted"
+    a = by_key(run(env))["ABC-1"]
+    assert a["state"] == "interrupted" and a["pr"] is None  # opened it, but the title says it's XYZ-9's
+    env.ag.report_stage("self_review", key="ABC-1", pr="#620")  # the agent insists: its chip, but no supersede
+    a = by_key(run(env))["ABC-1"]
+    assert a["pr"] == "#620" and a["pr_source"] == "reported" and a["state"] == "interrupted"
+    p = env.core.data_dir() / "stages.json"  # back to no reported PR for the next check
+    s = json.loads(p.read_text())
+    s["by_key"]["ABC-1"]["ts"] = s["by_key"]["ABC-1"]["since"] = (NOW - timedelta(minutes=110)).timestamp()
+    s["by_key"]["ABC-1"]["pr"] = None
+    p.write_text(json.dumps(s))
     (env.core.data_dir() / "prs.json").unlink()
     gh_on(env, monkeypatch, {"620": ("OPEN", "Docs: no key in the title")})
     assert by_key(run(env))["ABC-1"]["state"] == "superseded"  # only ABC-1 worked on it
@@ -1654,3 +1669,170 @@ def test_queue_header_count_and_defaults(env):
     assert d["queue"] == [] and d["queued"] == 0 and d["queue_sources"] == []
     readme = (ROOT / "README.md").read_text()
     assert all(k in readme for k in ("queue_sources", "gray_while_pr_open", "key_url", "waiting_on"))
+
+
+# ---------------------------------------------------------------- 0.4.2: a run's PR belongs to its card
+
+SPEC_RESULT = ('execute_code ok 0.4s: {"output": "Calls UI: Calls tab In Progress\\nSpec card H8. Spec: docs/specs/calls-ui.md '
+               '(PR #592, merged)\\n"}')
+
+
+def test_pr_only_mentioned_in_the_brief_is_not_the_runs(env, monkeypatch):
+    write_deleg(env.live, "deleg_a", [{"goal": "ABC-2190 (3 pts): calls tab, per spec PR #592", "idle": 1, "events": [
+        (9, "result", SPEC_RESULT), (8, "tool", "-> terminal(gh pr view 592 -R o/r --json body)"),
+        (7, "result", 'terminal ok: {"output": "https://github.com/o/r/pull/592"}'),  # gh pr view printed its URL
+        (6, "result", "terminal ok: 616bba10 Merge pull request #625 from o/abc-2207"), (1, "tool", "-> read_file(src/a.ts)")]}])
+    a = by_key(run(env))["ABC-2190"]
+    assert a["pr"] is None and a["pr_source"] is None and a["pr_url"] is None and env.gh_calls == []
+    fake = gh_on(env, monkeypatch, {"592": ("MERGED", "Spec: calls UI redesign")})
+    a = by_key(run(env))["ABC-2190"]
+    assert a["pr"] is None and [c[3] for c in fake.calls] == ["592"]  # looked up: the title isn't this card's
+
+
+def test_pr_whose_title_names_the_card_is_chosen(env, monkeypatch):
+    write_deleg(env.live, "deleg_a", [{"goal": "ABC-1: widget (resume; your PR may be #660)", "idle": 1, "events": [
+        (9, "result", SPEC_RESULT), (8, "tool", "-> terminal(gh pr checks 629 -R o/r)"),
+        (7, "tool", "-> terminal(gh pr view 640 -R o/r)"), (6, "tool", "-> terminal(gh pr view 650 -R o/r)")]}])
+    gh_on(env, monkeypatch, {"592": ("MERGED", "Spec: calls UI"), "629": ("MERGED", "ABC-1: widget"),
+                             "640": ("OPEN", "ABC-1: widget follow-up"), "650": ("OPEN", "XYZ-2: other"),
+                             "660": ("OPEN", "ABC-12: the neighbour card")})
+    a = by_key(run(env))["ABC-1"]
+    assert a["pr"] == "#640" and a["pr_source"] == "title" and a["pr_url"] == "https://github.com/o/r/pull/640"
+    write_deleg(env.live, "deleg_b", [{"goal": "ABC-2: thing, see #700", "idle": 1, "events": [
+        (8, "tool", "-> terminal(gh pr create --title x)"), (7, "result", "ok: https://github.com/o/r/pull/600"),
+        (6, "tool", "-> terminal(gh pr view 610 -R o/r)")]}])
+    gh_on(env, monkeypatch, {"600": ("OPEN", "ABC-2: thing"), "610": ("OPEN", "ABC-2: docs"), "700": ("OPEN", "ABC-2: more")})
+    b = by_key(run(env))["ABC-2"]
+    assert b["pr"] == "#600" and b["pr_source"] == "title"  # the one it opened beats higher mentioned ones
+    write_deleg(env.live, "deleg_c", [{"goal": "ABC-3: thing (PR #710 is yours)", "idle": 1}])
+    gh_on(env, monkeypatch, {"710": ("OPEN", "ABC-3: thing")})
+    assert by_key(run(env))["ABC-3"]["pr"] == "#710"  # a goal mention counts once its title names the card
+
+
+def test_opened_pr_chosen_without_lookups(env):
+    write_deleg(env.live, "deleg_a", [{"goal": "ABC-1: widget", "idle": 1, "events": [
+        (9, "result", SPEC_RESULT), (8, "tool", "-> terminal(gh pr view 592)"),
+        (7, "tool", "-> terminal(git push -q origin abc-1 + 1 command)"),
+        (6, "result", 'terminal ok 5.7s: {"output": "https://github.com/o/r/pull/629", "exit_code": 0, "error": null}'),
+        (5, "tool", "-> terminal(gh pr view 640 --json url -q .url)"),
+        (4, "result", 'terminal ok: {"output": "https://github.com/o/r/pull/640", "exit_code": 0}')]}])
+    a = by_key(run(env))["ABC-1"]
+    assert a["pr"] == "#629" and a["pr_source"] == "created" and a["pr_url"] == "https://github.com/o/r/pull/629"
+    assert env.gh_calls == []
+    write_deleg(env.live, "deleg_b", [{"goal": "ABC-2: widget", "idle": 1, "events": [
+        (8, "tool", '-> terminal(gh pr create --base develop --title "ABC-2: widget (follow-up to #523)")'),
+        (7, "result", 'terminal ok: {"output": "Creating pull request\\nhttps://github.com/o/r/pull/631\\n"}')]}])
+    b = by_key(run(env))["ABC-2"]
+    assert b["pr"] == "#631" and b["pr_source"] == "created"
+
+
+def test_pr_reported_with_agent_stage_wins(env, monkeypatch, tools):
+    write_deleg(env.live, "deleg_a", [{"goal": "ABC-1: widget", "idle": 1, "events": [
+        (8, "tool", "-> terminal(gh pr create)"), (7, "result", "ok: https://github.com/o/r/pull/629")]}])
+    h = tools._wrap(tools._stage, wants_task=True)
+    out = json.loads(h({"stage": "ci", "key": "ABC-1", "pr": "https://github.com/o/r/pull/650"}))
+    assert out["ok"] and out["pr"] == "#650"
+    gh_on(env, monkeypatch, {"629": ("OPEN", "ABC-1: widget"), "650": ("OPEN", "Docs")})
+    a = by_key(run(env))["ABC-1"]
+    assert a["pr"] == "#650" and a["pr_source"] == "reported"
+    env.ag.report_stage("in_review", key="ABC-1", note="waiting on review")  # no PR: the reported one carries over
+    assert by_key(run(env))["ABC-1"]["pr"] == "#650"
+    write_deleg(env.live, "deleg_b", [{"goal": "ABC-2: gadget", "idle": 1}])
+    env.ag.report_stage("fixing", key="ABC-2", note="paused for #620 fix job")  # a bare '#620' may be anyone's
+    assert by_key(run(env))["ABC-2"]["pr"] is None
+    env.ag.report_stage("fixing", key="ABC-2", note="pr-fix on PR #651")  # 'PR #651' in the note counts
+    env.ag.report_stage("fixing", key="ABC-2")  # and carries over
+    gh_on(env, monkeypatch, {"651": ("OPEN", "ABC-2: gadget"), "652": ("OPEN", "XYZ-9: theirs")})
+    assert by_key(run(env))["ABC-2"]["pr"] == "#651" and by_key(run(env))["ABC-2"]["pr_source"] == "reported"
+    env.ag.report_stage("fixing", key="ABC-2", note="rebased on PR #652")  # a noted PR named for another card: no
+    assert by_key(run(env))["ABC-2"]["pr"] is None
+    assert json.loads(h({"stage": "ci", "key": "ABC-1", "pr": "soon"}))["ok"] is False  # not a PR: readable error
+    assert tools.STAGE["parameters"]["properties"]["pr"]["type"] == "string"
+
+
+def test_agent_stage_pr_by_task_and_from_transcript(env, registry):
+    write_deleg(env.live, "deleg_a", [
+        {"goal": "ABC-1: widget", "idle": 1},
+        {"goal": "ABC-2: gadget", "idle": 1, "events": [
+            (6, "tool", "-> agent_stage({'key': 'ABC-2', 'note': 'PR #629 open, CI running', 'stage': 'ci'})"),
+            (5, "tool", "-> agent_stage({'key': 'XYZ-9', 'note': 'PR #700 open', 'stage': 'ci'})"),  # another card's
+            (4, "tool", "-> agent_stage({'stage': 'fixing'})")]}])
+    registry["sa-0-q"] = {"delegation_id": "deleg_a", "goal": "ABC-1: widget"}
+    env.ag.report_stage("ci", task_id="sa-0-q", pr="#41")
+    env.ag.report_stage("in_review", task_id="sa-0-q")
+    k = by_key(run(env))
+    assert k["ABC-1"]["pr"] == "#41" and k["ABC-2"]["pr"] == "#629" and k["ABC-2"]["pr_source"] == "reported"
+    p = env.core.data_dir() / "stages.json"
+    s = json.loads(p.read_text())
+    by_key_rec = s["by_key"].pop("ABC-1")
+    p.write_text(json.dumps(s))
+    assert by_key(run(env))["ABC-1"]["pr"] == "#41"  # the task's own record carried it over too
+    s["by_key"]["ABC-1"] = by_key_rec  # a 0.4.1 report: no pr field, the note names it
+    for rec in (s["by_task"]["deleg_a:0"], s["by_key"]["ABC-1"]):
+        rec.pop("pr"), rec.pop("note_pr")
+    s["by_task"]["deleg_a:0"]["note"] = "PR #42 open"
+    p.write_text(json.dumps(s))
+    assert by_key(run(env))["ABC-1"]["pr"] == "#42"
+
+
+def test_old_key_report_pr_not_reused(env):
+    env.ag.report_stage("done", key="ABC-1", pr="#11")
+    p = env.core.data_dir() / "stages.json"
+    s = json.loads(p.read_text())
+    s["by_key"]["ABC-1"]["ts"] = (NOW - timedelta(minutes=300)).timestamp()  # before this run started
+    p.write_text(json.dumps(s))
+    write_deleg(env.live, "deleg_a", [{"goal": "ABC-1: next round", "idle": 1}])
+    assert by_key(run(env))["ABC-1"]["pr"] is None
+
+
+def test_keyless_runs_keep_their_transcript_pr(env):
+    write_deleg(env.live, "deleg_a", [{"goal": "Rebase PR #700 now", "idle": 1},
+                                      {"goal": "Tidy the flaky e2e", "idle": 1, "events": [(3, "result", SPEC_RESULT)]}])
+    k = {a["id"]: a for a in run(env)["agents"]}
+    assert k["deleg_a:0"]["key"] == "#700" and k["deleg_a:0"]["pr"] == "#700" and k["deleg_a:0"]["pr_source"] == "transcript"
+    assert k["deleg_a:1"]["pr"] == "#592"  # no card key: the old rule
+
+
+def test_mentioned_pr_neither_supersedes_nor_links(env, monkeypatch):
+    started_at(env, monkeypatch, 15)
+    write_deleg(env.live, "deleg_1", [{"goal": "ABC-1: calls tab", "idle": 60, "events": [
+        (70, "result", SPEC_RESULT), (65, "tool", "-> terminal(gh pr view 592 -R o/r)")]}], started=NOW - timedelta(minutes=120))
+    write_deleg(env.live, "deleg_2", [{"goal": "Address the review comments on PR #592", "idle": 1}])
+    k = by_key(run(env))
+    assert k["ABC-1"]["state"] == "interrupted" and k["#592"]["key_source"] == "pr"  # no lookup: not linked to ABC-1
+    gh_on(env, monkeypatch, {"592": ("MERGED", "Spec: calls UI")})
+    d = run(env)
+    k = by_key(d)
+    assert k["ABC-1"]["state"] == "interrupted" and k["ABC-1"]["pr"] is None and d["interrupted_count"] == 1
+    assert k["#592"]["key_source"] == "pr" and k["ABC-1"]["earlier_runs"] == []
+
+
+def test_pr_lookups_for_runs_stay_bounded(env, monkeypatch):
+    mentions = [(9 - i * 0.1, "tool", f"-> terminal(gh pr view {n} -R o/r)") for i, n in enumerate(range(500, 510))]
+    write_deleg(env.live, "deleg_a", [
+        {"goal": "ABC-1: many mentions", "idle": 1, "events": mentions},
+        {"goal": "ABC-2: opened one", "idle": 1, "events": mentions[:3] + [
+            (2, "tool", "-> terminal(gh pr create)"), (1, "result", "ok: https://github.com/o/r/pull/520")]}])
+    fake = gh_on(env, monkeypatch, {})
+    run(env)
+    asked = sorted(c[3] for c in fake.calls)
+    assert asked == sorted(["520"] + [str(n) for n in range(510 - env.ag.MAX_MENTION_LOOKUPS, 510)])
+
+
+def test_choose_pr_rules(env):
+    import re
+    rx, ch = re.compile(env.ag.DEFAULT_KEY_REGEX), env.ag.choose_pr
+    c = {"reported": None, "created": ["600"], "seen": ["592", "600", "610", "700"]}
+    t = {"600": "ABC-2: thing", "610": "ABC-2: docs", "700": "ABC-2 more", "592": "Spec"}
+    assert ch("ABC-2", c, t, rx) == ("600", "title")  # opened beats mentioned, even higher ones
+    assert ch("ABC-2", dict(c, created=[]), t, rx) == ("700", "title")  # else the highest
+    assert ch("ABC-2", dict(c, reported="5"), t, rx) == ("5", "reported")
+    assert ch("ABC-2", dict(c, reported="5", noted="6"), t, rx) == ("5", "reported")  # the pr field beats the note
+    assert ch("ABC-2", dict(c, noted="6"), {**t, "6": "Docs"}, rx) == ("6", "reported")
+    assert ch("ABC-2", dict(c, noted="650"), {**t, "650": "XYZ-1: theirs"}, rx) == ("600", "title")  # another card's
+    assert ch("ABC-2", c, {}, rx) == ("600", "created")
+    assert ch("ABC-2", dict(c, created=["600", "601"]), {}, rx) == ("601", "created")
+    assert ch("ABC-2", c, {"600": "XYZ-1: theirs"}, rx) == (None, None)  # opened, but named for another card
+    assert ch("ABC-2", c, {"600": "Docs: no key"}, rx) == ("600", "created")
+    assert ch("ABC-2", dict(c, created=[]), {}, rx) == (None, None)  # mentions alone never
+    assert ch("ABC-2", dict(c, created=[]), {"610": "ABC-21: close but no"}, rx) == (None, None)

@@ -21,7 +21,7 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'workboard'
 const PAGE = '/workboard'
-const VERSION = '0.4.1'
+const VERSION = '0.4.2'
 const CHANGELOG = 'https://github.com/bradonf333/hermes-workboard/blob/main/CHANGELOG.md'
 const POLL_MS = 2 * 60 * 1000
 const FRESH_MS = 24 * 60 * 60 * 1000 // notes/moves younger than this glow
@@ -697,7 +697,7 @@ function WhatsNew({ onDismiss }) {
     style: { display: 'flex', alignItems: 'center', gap: 10, margin: '10px 16px 0', padding: '8px 12px', borderRadius: 8, fontSize: 12.5, background: `color-mix(in srgb, ${JIRA} 14%, transparent)`, color: 'var(--ui-text-secondary)' },
     children: [
       jsx(Codicon, { name: 'sparkle', size: 14 }),
-      jsxs('span', { style: { flex: 1 }, children: [jsx('b', { children: `Workboard ${VERSION}: ` }), 'queue sources: a JSON file of work waiting to start shows in order in a step like Queued, marked ready or "waiting on #620" (gray while that PR is open), with "N queued" in the header. 0.4.0 added superseded dead runs, PR-title cards and file job sources.'] }),
+      jsxs('span', { style: { flex: 1 }, children: [jsx('b', { children: `Workboard ${VERSION}: ` }), 'agent cards only show a PR that belongs to their card: one the agent reported (agent_stage pr), one whose title has the card key, or one it opened. A PR merely mentioned in the brief (a spec PR) no longer shows, links or supersedes. 0.4.1 added queue sources.'] }),
       jsx(Button, { size: 'sm', variant: 'ghost', onClick: () => openUrl(CHANGELOG), children: 'Changelog' }),
       jsx(Button, { size: 'sm', variant: 'ghost', onClick: onDismiss, children: 'Dismiss' })
     ]

@@ -48,7 +48,7 @@ const plugin = (await import(pathToFileURL(join(tmp, 'plugin.mjs')).href)).defau
 
 // ---- fake backend
 const iso = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString()
-const state = { jira: false, asana: true, agents: true, badges: true, agentsFail: false, noAgents: false, dupes: false, version: '0.4.1' }
+const state = { jira: false, asana: true, agents: true, badges: true, agentsFail: false, noAgents: false, dupes: false, version: '0.4.2' }
 const steps = ids => ids.map(([id, label]) => ({ id, label }))
 const CODE_TH = { queued: [null, null], coding: [15, 30], self_review: [20, 45], ci: [40, 75], in_review: [null, null], fixing: [15, 30], done: [null, null] }
 const CODE = steps([['queued', 'Queued'], ['coding', 'Coding'], ['self_review', 'Self review'], ['ci', 'Waiting on CI'], ['in_review', 'In review'], ['fixing', 'Fixing PR comments'], ['done', 'Done']])
@@ -90,7 +90,7 @@ const agentsData = () => ({
     ...(state.dupes ? [agent('d11:0', 'ABC-2', 'fixing', { finished: true, interrupted: true, status: 'interrupted', state: 'interrupted', started: iso(10) })] : []),
     agent('d2:0', 'ABC-3', 'self_review', { state: 'stuck', stale: true, idle_min: 69, stage_min: 45, pr: '#620', stage_source: 'hint' }),
     agent('d7:0', 'ABC-4', 'fixing', { state: 'quiet', quiet: true, idle_min: 18, stage_min: 25 }),
-    agent('d3:0', 'ABC-5', 'done', { finished: true, status: 'completed', pr: '#616' }),
+    agent('d3:0', 'ABC-5', 'done', { finished: true, status: 'completed', pr: '#616', pr_source: 'created' }),
     agent('d4:0', 'RV-1', 'reading', { flow: 'rev' }),
     agent('d5:0', 'ABC-9', 'ci', { ci: true, pr: '#619', state: 'waiting', waiting: true }),
     // a run that died with a restart and was never resumed
@@ -158,7 +158,7 @@ const root = createRoot(document.getElementById('root'))
 await act(async () => root.render(page.render()))
 await flush()
 check(text().includes('Connect Jira'), 'no Jira -> setup screen')
-check(storage.get('seenVersion') === '0.4.1', 'fresh install: What\'s new marked as seen')
+check(storage.get('seenVersion') === '0.4.2', 'fresh install: What\'s new marked as seen')
 await click(byText('button', 'Show agents'))
 check(document.querySelector('[data-agents-view]') && document.querySelectorAll('[data-stage]').length === 7, 'Agents tab works without Jira')
 await click(document.querySelector('[data-tab="board"]'))
@@ -385,9 +385,9 @@ await act(async () => root2.render(page.render()))
 await flush()
 check(document.querySelector('[data-agents-error]')?.textContent.includes("Couldn't load agents: transcripts unreadable"), 'error state when /agents fails')
 check(document.querySelector('[data-panel-update]')?.textContent.includes('0.5.0'), 'panel update note when the gateway is newer')
-check(document.querySelector('[data-whats-new]')?.textContent.includes('0.4.1') && document.querySelector('[data-whats-new]').textContent.includes('queue sources'), "What's new banner for upgraders")
+check(document.querySelector('[data-whats-new]')?.textContent.includes('0.4.2') && document.querySelector('[data-whats-new]').textContent.includes('belongs to their card'), "What's new banner for upgraders")
 await click(byText('button', 'Dismiss'))
-check(!document.querySelector('[data-whats-new]') && storage.get('seenVersion') === '0.4.1', "What's new dismissed (remembered)")
+check(!document.querySelector('[data-whats-new]') && storage.get('seenVersion') === '0.4.2', "What's new dismissed (remembered)")
 
 // badges switched off in settings
 state.agentsFail = false

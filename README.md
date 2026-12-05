@@ -131,7 +131,7 @@ finished in the last 12 hours:
 **How an agent's step is decided**, in this order:
 
 1. **The agent says so** with the `agent_stage` tool (`stage`, optional `key`,
-   optional `note`). Hermes passes the calling subagent's id to the tool, so
+   optional `note`, optional `pr`). Hermes passes the calling subagent's id to the tool, so
    the report lands on exactly that agent (several agents on one ticket stay
    apart). A top-level agent passes `key` instead.
 2. **Hints**: each step can list regexes; the newest step whose hint matches
@@ -143,6 +143,24 @@ To get reliable steps, tell your agents to report them, e.g. in a skill or the
 `delegate_task` goal: *"Call `agent_stage` with `coding`, `self_review`, `ci`,
 `in_review`, `fixing`, `done` as you reach each step."* If you pass explicit
 `toolsets` to `delegate_task`, include `workboard` so the child has the tool.
+
+**Which PR a card shows.** A run with a card key only shows a PR that
+belongs to that card, never one merely mentioned in its brief or a tool
+result (a spec PR, the base branch's last merge, someone else's PR it read):
+
+1. the PR the agent reported with `agent_stage`: its `pr` argument (`42`,
+   `#42` or the PR link), else a `PR #42` in its `note` (a bare `#42` doesn't
+   count, and with PR lookups on, a noted PR whose title names another card
+   is ignored). A reported PR carries over to later reports that don't name one;
+2. with PR lookups on, a PR the run touched whose **title** has the card key:
+   one it opened beats one it only mentioned, then the highest number;
+3. a PR the run **opened**: the output of `gh pr create` (or a bare PR link as
+   a command's output), unless its title names another card.
+
+Otherwise the card shows no PR. Runs known only by `#<PR>` (and unkeyed runs)
+keep the PR from their goal or transcript, and file jobs take theirs from the
+file name. Add to your agents' instructions: *"Once your PR is open, call
+`agent_stage` with `pr` set to it."*
 
 ### Your own flows
 
@@ -312,8 +330,10 @@ waits on GitHub and a failure just means "unknown". The repository comes
 from PR links (`github.com/<owner>/<repo>/pull/<n>`) and `gh ... --repo` in
 the agents' transcripts, a job source's `repo`, else **PR repository**
 (`pr_repo`). The card's PR is one whose title has the card's key, or one
-with no key in its title that only this card's agents worked on. The PR
-chip on a card opens the PR.
+with no key in its title that only this card's agents worked on, chosen per
+run as in [Which PR a card shows](#agents-tab): a PR only mentioned in a
+run's brief never supersedes or links anything. The PR chip on a card opens
+the PR.
 
 ```bash
 hermes config set plugins.entries.workboard.settings.pr_lookup gh
@@ -476,7 +496,9 @@ come with safe defaults. Auto-update never applies a release that adds tools
 (0.2.0 adds `agent_stage`), so that one needs your click. 0.4.0 adds
 settings (`pr_lookup`, `pr_repo`, `job_sources`; 0.4.1 `queue_sources`), all off by default, so
 nothing changes until you set them; if auto-update doesn't pick it up, click
-Update. If Desktop runs on a
+Update. 0.4.2 adds no settings (`agent_stage` gains an optional `pr`
+argument); cards may show fewer PRs, since a PR only mentioned in a brief no
+longer counts. If Desktop runs on a
 different computer than the gateway, Update refreshes only the gateway's copy:
 run **Install from Git** with **Force reinstall** to update the page too (the
 page tells you with a "Panel update needed" note).

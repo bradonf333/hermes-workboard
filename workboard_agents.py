@@ -16,6 +16,10 @@ card key and the newest one wins (a running one always does); the others are lis
 card's PR is open or merged (``pr_lookup``). Jobs from configured file sources (``job_sources``, see
 workboard_sources) join the same cards; a PR's title names its card.
 
+A keyed run's PR is only one that belongs to its card (``choose_pr``): the PR the agent reported with
+agent_stage, else a PR whose title has the card key, else a PR the agent opened (``gh pr create``). A PR
+merely mentioned in the brief or a tool result (a spec PR, the base branch's merge) is never the run's PR.
+
 Only tool-call one-liners (already credential-redacted by Hermes) leave this
 module; assistant text, thinking, results and summaries never do. Stdlib only.
 Nothing here can stop or steer an agent.
@@ -83,6 +87,17 @@ CI_RE = re.compile(r"\bgh (?:pr checks|run watch|run view)\b")
 _NUM = r"(\d+)(?!\d)(?!\s*…)"  # a number the log didn't truncate mid-way
 PR_RES = [re.compile(r"\bgh pr (?:create|view|checks|ready|edit|merge|comment|diff)\s+#?" + _NUM),
           re.compile(r"/pull/" + _NUM), re.compile(r"\bPR #" + _NUM)]
+# 0.4.2: which PRs belong to a run. gh pr create prints the new PR's URL as its last output line.
+PR_CREATE_RE = re.compile(r"\bgh pr create\b")
+PR_QUERY_RE = re.compile(r"\bgh (?:pr (?:view|list|status|checks|diff)|search|api)\b")  # read others' PRs
+CREATED_URL_RE = re.compile(r'(?:"output": "|\\n|^[^{"]*?: )https://github\.com/[\w.-]+/[\w.-]+/pull/' + _NUM
+                            + r'(?=\\n|"|\s*$)')
+NOTE_PR_RE = re.compile(r"(?:\bPR\s*#?\s*|/pull/)" + _NUM, re.I)  # "PR #42 open"; a bare "#42" may be anyone's
+STAGE_PR_ARG_RE = re.compile(r"""['"]pr['"]:\s*['"]?(?:[^'"]*?/pull/|PR\s*#?|#)?""" + _NUM)
+STAGE_NOTE_ARG_RE = re.compile(r"""['"]note['"]:\s*(?:'([^']*)|"([^"]*))""")
+STAGE_KEY_ARG_RE = re.compile(r"""['"]key['"]:\s*['"]([^'"]*)""")
+GOAL_PR_RE = re.compile(r"(?:PR\s*#|pull/|#)(\d+)")
+MAX_MENTION_LOOKUPS = 3  # per run without an own PR: its highest-numbered mentioned PRs get a title check
 LINE_RE = re.compile(r"^(\d\d):(\d\d):(\d\d) ([a-z_]+)\s*\| ?(.*)$")
 FINAL_STATUS_RE = re.compile(r"\bstatus=([a-z_]+)")
 
@@ -368,6 +383,7 @@ def parse_log(path: Path) -> dict:
         if line.startswith("started: "):
             started = _local(line[9:].strip())
     events, final, pr, pr_result, repos = [], None, None, None, {}
+    seen, created, reported, last_call = [], [], [], None
     day = mtime.date()
     raw = []
     for line in tail.splitlines():
@@ -389,7 +405,12 @@ def parse_log(path: Path) -> dict:
     stamped.reverse()
     for t, role, text in stamped:
         if role == "tool" and text.startswith("-> "):
-            events.append({"at": t, "role": "tool", "text": text[3:].strip()})
+            last_call = text[3:].strip()
+            events.append({"at": t, "role": "tool", "text": last_call})
+            if last_call.startswith("agent_stage("):
+                rp = stage_call_pr(last_call)
+                if rp:
+                    reported.append(rp)
         elif role in ("result", "final"):
             events.append({"at": t, "role": role, "text": ""})
             if role == "final":
@@ -406,8 +427,91 @@ def parse_log(path: Path) -> dict:
                     else:
                         pr_result = pm[1]
                     break
+            seen += [m[1] for rx in PR_RES for m in rx.finditer(text)]
+        if role == "result":  # PRs this run opened: the result of a gh pr create, or a bare PR URL as output
+            if last_call and PR_CREATE_RE.search(last_call):
+                created += [m[1] for m in PR_RES[1].finditer(text)]
+            elif not (last_call and PR_QUERY_RE.search(last_call)):
+                created += [m[1] for m in CREATED_URL_RE.finditer(text)]
+            last_call = None
     return {"started": started, "mtime": mtime, "events": events, "final": final, "pr": pr or pr_result,
-            "last_role": stamped[-1][1] if stamped else None, "pr_repos": repos}
+            "last_role": stamped[-1][1] if stamped else None, "pr_repos": repos,
+            "seen": _nums(seen), "created": _nums(created), "reported": reported}
+
+
+def _nums(xs) -> list[str]:
+    """PR numbers, normalized and deduped, in order of (last) appearance."""
+    out = [str(int(x)) for x in xs]
+    return list(reversed(dict.fromkeys(reversed(out))))
+
+
+def pr_number(v) -> str | None:
+    """A PR number from '42', '#42', 'PR #42' or a PR URL; None when it isn't one."""
+    s = str(v if v is not None else "").strip()
+    m = re.fullmatch(r"(?:PR\s*)?#?(\d{1,9})", s, re.I) or re.fullmatch(r"https?://\S*/pull/(\d{1,9})/?\S*", s)
+    return str(int(m[1])) if m else None
+
+
+def note_pr(note) -> str | None:
+    """The PR an agent_stage note names ('PR #42 open', '.../pull/42'); a bare '#42' doesn't count."""
+    m = NOTE_PR_RE.search(str(note or ""))
+    return str(int(m[1])) if m else None
+
+
+def stage_call_pr(call: str) -> tuple[str | None, str, str] | None:
+    """(key or None, PR, 'pr' | 'note') from an agent_stage tool call one-liner that reports a PR."""
+    m = STAGE_PR_ARG_RE.search(call)
+    n, kind = (m[1], "pr") if m else (None, None)
+    if not n:
+        nm = STAGE_NOTE_ARG_RE.search(call)
+        n, kind = note_pr((nm[1] if nm[1] is not None else nm[2]) if nm else ""), "note"
+    if not n:
+        return None
+    km = STAGE_KEY_ARG_RE.search(call)
+    return ((km[1].strip() or None) if km else None), str(int(n)), kind
+
+
+def _rec_prs(rec: dict | None) -> tuple[str | None, str | None]:
+    """(pr field, PR named in the note) of a stored agent_stage report (0.4.1 reports: the note only)."""
+    if not rec:
+        return None, None
+    return pr_number(rec.get("pr")) if rec.get("pr") else None, rec.get("note_pr") or note_pr(rec.get("note"))
+
+
+def choose_pr(key: str, cands: dict, titles: dict, rx: re.Pattern) -> tuple[str | None, str | None]:
+    """A keyed run's PR and why: (number, 'reported' | 'title' | 'created') or (None, None).
+    1. the PR the agent reported with agent_stage: its pr, else a 'PR #N' in its note unless that PR's title
+       names another card;
+    2. a PR whose title (``titles``: number -> title, from the cached lookups) has the card key: one the
+       run opened beats one it only mentioned, then the highest number;
+    3. a PR the run opened (gh pr create) whose title doesn't name another card.
+    A PR only mentioned (brief, kickoff, a spec link, someone else's PR) never counts without its title."""
+    if cands.get("reported"):
+        return cands["reported"], "reported"
+    keys_in = lambda t: {m.group(0) for m in rx.finditer(t or "")}
+    noted = cands.get("noted")
+    if noted and not (noted in titles and keys_in(titles[noted]) and key not in keys_in(titles[noted])):
+        return noted, "reported"
+    created = cands.get("created") or []
+    named = [n for n in dict.fromkeys(created + (cands.get("seen") or [])) if n in titles and key in keys_in(titles[n])]
+    if named:
+        pool = [n for n in named if n in created] or named
+        return max(pool, key=int), "title"
+    ok = [n for n in created if not (n in titles and keys_in(titles[n]))]
+    if ok:
+        return max(ok, key=int), "created"
+    return None, None
+
+
+def own_prs(cands: dict) -> list[str]:
+    """PRs a run reported or opened (newest first): looked up first, and they spare its mentions a lookup."""
+    return [n for n in (cands.get("reported"), cands.get("noted")) if n] + list(reversed(cands.get("created") or []))
+
+
+def mentioned_prs(cands: dict) -> list[str]:
+    """The highest-numbered PRs a run only mentioned (title check candidates)."""
+    rest = set(cands.get("seen") or []) - set(cands.get("created") or [])
+    return sorted(rest, key=int, reverse=True)[:MAX_MENTION_LOOKUPS]
 
 
 # ---------------------------------------------------------------- liveness
@@ -654,15 +758,22 @@ def resolve_task(task_id: str | None) -> dict | None:
     return {"delegation_id": deleg, "index": int(idx), "goal": goal}
 
 
-def report_stage(stage: str, key: str = "", note: str = "", task_id: str | None = None) -> dict:
+def report_stage(stage: str, key: str = "", note: str = "", task_id: str | None = None, pr=None) -> dict:
     """Store an agent's own 'I'm at step X' report. Mapped to the calling delegation task when
-    Hermes can tell us which subagent called; else (or also) by card key."""
+    Hermes can tell us which subagent called; else (or also) by card key. ``pr`` (or a PR in the note) is the
+    run's PR on its card; it carries over to later reports that don't name one."""
     stage = (stage or "").strip().lower()
     if not STAGE_RE.match(stage):
         raise core.WorkboardError("stage must be a step id like 'coding' or 'self_review'", 400)
     key = (key or "").strip()[:64]
     explicit = bool(key)
     note = re.sub(r"\s+", " ", note or "").strip()[:200]
+    pr_n = None
+    if pr not in (None, ""):
+        pr_n = pr_number(pr)
+        if not pr_n:
+            raise core.WorkboardError("pr must be a PR number like 42 or #42, or a PR link", 400)
+    noted = note_pr(note)
     task = resolve_task(task_id)
     if task and not key:
         key = extract_key(task["goal"], key_regex())
@@ -675,15 +786,19 @@ def report_stage(stage: str, key: str = "", note: str = "", task_id: str | None 
         if tid:
             prev = d["by_task"].get(tid) or {}
             rec_t = dict(rec, explicit=explicit, since=prev.get("since") if prev.get("stage") == stage else rec["ts"])
+            rec_t["pr"], rec_t["note_pr"] = pr_n or prev.get("pr"), noted or prev.get("note_pr")
             d["by_task"][tid] = rec_t
         if key:
             prev = d["by_key"].get(key) or {}
-            d["by_key"][key] = dict(rec, since=prev.get("since") if prev.get("stage") == stage else rec["ts"])
+            d["by_key"][key] = dict(rec, since=prev.get("since") if prev.get("stage") == stage else rec["ts"],
+                                    pr=pr_n or prev.get("pr"), note_pr=noted or prev.get("note_pr"))
         _save_stages(d)
     fl, _ = flows()
     flow = match_flow(key, fl)
     known = [s["id"] for s in flow["stages"]]
     out = {"stage": stage, "key": key, "mapped_to": f"{tid}" if tid else f"key {key}", "flow": flow["id"]}
+    if pr_n:
+        out["pr"] = f"#{pr_n}"
     if stage not in known:
         out["warning"] = f"'{stage}' isn't a step of the '{flow['label']}' flow. Steps: {', '.join(known)}"
     return out
@@ -711,7 +826,8 @@ def _agent(deleg: str, manifest: dict, task: dict, ctx: dict) -> dict | None:
     log = ctx["root"] / deleg / f"task-{idx}.log"  # never trust the manifest's absolute path
     now: datetime = ctx["now"]
     info = parse_log(log) if log.is_file() else {"started": None, "mtime": None, "events": [], "final": None,
-                                                  "pr": None, "last_role": None, "pr_repos": {}}
+                                                  "pr": None, "last_role": None, "pr_repos": {},
+                                                  "seen": [], "created": [], "reported": []}
     started = info["started"] or _local(manifest.get("started")) or info["mtime"] or now
     last = info["mtime"] or started
     status = str(task.get("status") or "running")
@@ -736,6 +852,7 @@ def _agent(deleg: str, manifest: dict, task: dict, ctx: dict) -> dict | None:
     tid = f"{deleg}:{idx}"
     rep_t = ctx["stages"]["by_task"].get(tid)
     key, key_source = resolve_key(goal, ctx["key_rx"], ctx["hints"], ctx["known"], _reported_key(rep_t, ctx["key_rx"]))
+    own = key_source in ("reported", "hint", "regex")  # a card key of its own: its PR must belong to that card
     if key_source == "pr" and tid in ctx.get("pr_link", {}):
         key, key_source = ctx["pr_link"][tid]  # (card key, 'pr-title' | 'pr-link')
     flow = match_flow(key, ctx["flows"])
@@ -774,7 +891,22 @@ def _agent(deleg: str, manifest: dict, task: dict, ctx: dict) -> dict | None:
         state = "interrupted"  # gray: never quiet/stuck, never "needs a look"
     else:
         state = "finished" if finished else classify(idle_s, step["quiet_after"], step["stuck_after"], last_tool, in_progress)
-    pr = info["pr"] or (re.search(r"PR\s*#(\d+)", goal) or [None, None])[1]
+    if own:
+        k_rep = ctx["stages"]["by_key"].get(key)
+        if k_rep and k_rep.get("ts", 0) < started.timestamp() - 60:
+            k_rep = None
+        mine = [(p, kind) for k, p, kind in reversed(info["reported"]) if not k or k == key]  # newest first
+        t_pr, t_note = _rec_prs(rep_t)
+        k_pr, k_note = _rec_prs(k_rep)
+        cands = {"reported": t_pr or k_pr or next((p for p, kind in mine if kind == "pr"), None),
+                 "noted": t_note or k_note or next((p for p, kind in mine if kind == "note"), None),
+                 "created": info["created"],
+                 "seen": _nums(GOAL_PR_RE.findall(goal) + info["seen"])}
+        pr, pr_source = choose_pr(key, cands, {}, ctx["key_rx"])  # titles join once the lookups are in
+    else:  # '#<PR>' helper runs and unkeyed runs: the PR in their goal or transcript, as before
+        cands = None
+        pr = info["pr"] or (re.search(r"PR\s*#(\d+)", goal) or [None, None])[1]
+        pr_source = "transcript" if pr else None
     return {
         "id": tid, "delegation_id": deleg, "index": idx, "key": key, "key_source": key_source,
         "keyed": key_source != "none", "title": short_title(goal, key), "goal": goal[:500],
@@ -787,13 +919,13 @@ def _agent(deleg: str, manifest: dict, task: dict, ctx: dict) -> dict | None:
         "idle_min": _fmt_min(idle_s), "state": state, "stale": state == "stuck", "quiet": state == "quiet",
         "waiting": state == "waiting", "quiet_after": step["quiet_after"], "stuck_after": step["stuck_after"],
         "ci": bool(not finished and last_tool and CI_RE.search(last_tool)),
-        "pr": f"#{pr}" if pr else None, "last_action": last_tool,
+        "pr": f"#{pr}" if pr else None, "pr_source": pr_source, "last_action": last_tool,
         "actions": [{"at": e["at"].isoformat(timespec="seconds"), "text": e["text"][:240]} for e in reversed(tools[-RECENT_ACTIONS:])],
         "timeline": [{"id": s["id"], "label": s["label"], "state": "done" if i < cur else "current" if i == cur else "todo"}
                      for i, s in enumerate(flow["stages"])],
         "failed": finished and not interrupted and status not in ("completed",),
         "earlier_runs": [], "pr_url": None, "job": None, "superseded": False, "superseded_by": None,
-        "_repos": info["pr_repos"],
+        "_repos": info["pr_repos"], "_pr_cands": cands,
     }
 
 
@@ -902,7 +1034,7 @@ def _job_run(src: dict, j: dict, key: str, key_source: str, pr_url: str | None, 
         "failed": status == "failed", "earlier_runs": [], "superseded": False, "superseded_by": None,
         "job": {"source": src["id"], "source_label": src["label"], "kind": j["kind"], "kind_label": j["kind_label"],
                 "log": j["log"], "status_text": j["status_text"]},
-        "_repos": {}, "_repo": src["repo"],
+        "_repos": {}, "_repo": src["repo"], "_pr_cands": None, "pr_source": "job",
     }
 
 
@@ -963,12 +1095,9 @@ def agents(now: datetime | None = None) -> dict:
         if got["error"]:
             ctx["source_errors"].append(f"job source '{s['id']}': {got['error']}")
         collected.append((s, got))
-    # Keyed runs per PR (for '#<PR>' runs and jobs), and which repo each PR number lives in.
-    by_pr: dict[str, set] = {}
+    # Which repo each PR number lives in.
     seen_repos: dict[str, set] = {}
     for a in runs:
-        if a["pr"] and a["key_source"] in ("reported", "hint", "regex"):
-            by_pr.setdefault(a["pr"], set()).add(a["key"])
         for n, r in a["_repos"].items():
             seen_repos.setdefault(n, set()).add(r)
     fallback_repo = sources.pr_repo_setting()
@@ -985,7 +1114,11 @@ def agents(now: datetime | None = None) -> dict:
     for s, got in collected:
         refs += [(repo_of(j["pr"], None, s["repo"]), j["pr"]) for j in got["jobs"] if j["state"] == "running"]
     refs += [(repo_of(a["pr"][1:], a), a["pr"][1:]) for a in runs if a["pr"] and a["key_source"] == "pr"]
-    refs += [(repo_of(a["pr"][1:], a), a["pr"][1:]) for a in runs if a["pr"] and a["key"] in dead_keys]
+    # Keyed runs' own PRs (reported, opened), then the PRs mentioned by runs with neither (a title naming the
+    # card makes one theirs); running runs and cards whose newest run may be dead first.
+    keyed = sorted((a for a in runs if a["_pr_cands"]), key=lambda a: a["finished"] and a["key"] not in dead_keys)
+    refs += [(repo_of(n, a), n) for a in keyed for n in own_prs(a["_pr_cands"])]
+    refs += [(repo_of(n, a), n) for a in keyed if not own_prs(a["_pr_cands"]) for n in mentioned_prs(a["_pr_cands"])]
     for s, got in collected:
         refs += [(repo_of(j["pr"], None, s["repo"]), j["pr"]) for j in got["jobs"]]
     for q, qd in queues:  # queue items waiting on PRs (only when the source grays them)
@@ -1001,6 +1134,22 @@ def agents(now: datetime | None = None) -> dict:
     def title_key(rec: dict | None) -> str | None:
         m = ctx["key_rx"].search((rec or {}).get("title") or "")
         return m.group(0) if m else None
+
+    # A keyed run's PR, now with the titles the lookups know (choose_pr); then the keyed runs per PR, for
+    # '#<PR>' runs and jobs. A PR only mentioned in a run's brief neither links nor supersedes anything.
+    by_pr: dict[str, set] = {}
+    for a in runs:
+        c = a["_pr_cands"]
+        if c:
+            titles = {}
+            for n in dict.fromkeys(own_prs(c) + (c["seen"] or [])):
+                rec = info_for(n, repo_of(n, a))
+                if rec:
+                    titles[n] = rec.get("title") or ""
+            num, a["pr_source"] = choose_pr(a["key"], c, titles, ctx["key_rx"])
+            a["pr"] = f"#{num}" if num else None
+        if a["pr"] and a["key_source"] in ("reported", "hint", "regex"):
+            by_pr.setdefault(a["pr"], set()).add(a["key"])
 
     def link(pr: str, rec: dict | None) -> tuple[str, str] | None:
         """The card a '#<PR>' run or job belongs to: the key in the PR's title, else the one keyed run on that PR."""

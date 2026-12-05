@@ -2,6 +2,26 @@
 
 All notable changes to Workboard for Hermes. Newest on top.
 
+## 0.4.2 (2026-12-05)
+
+- **Fix: agent cards showed a PR that wasn't theirs.** The PR chip took any
+  PR link or `PR #N` in a run's transcript, so builders whose brief cited a
+  spec PR (`Spec: ... (PR #592, merged)`) showed `PR #592`. A run with a card
+  key now only shows a PR that belongs to its card: (1) the PR the agent
+  reported with `agent_stage` (new optional `pr` argument, or `PR #N` in the
+  note), (2) with PR lookups on, a PR whose title has the card key (one the
+  run opened beats one it only mentioned, then the highest number), (3) a PR
+  the run opened (`gh pr create` output), unless its title names another
+  card. Otherwise no PR.
+- The same rule feeds superseding and `#<PR>` linking: a PR merely mentioned
+  in a run's brief no longer supersedes that card's dead run or pulls a
+  `#<PR>` helper run onto it.
+- `agent_stage` takes an optional `pr` (`42`, `#42` or the PR link); it
+  carries over to later reports. A bare `#42` in a note doesn't count.
+- Unchanged: runs known only by `#<PR>` and unkeyed runs keep the PR from
+  their goal or transcript; file jobs take theirs from the file name. PR
+  lookups for a run are bounded (its own PRs, else its 3 highest mentions).
+
 ## 0.4.1 (2026-12-04)
 
 - **Queue sources** (new setting `queue_sources`, default empty = off): a

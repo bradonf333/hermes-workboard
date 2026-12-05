@@ -58,7 +58,7 @@ STAGE = {
         "waiting on CI, 'in_review' once the PR is up, 'fixing' when addressing review comments, 'done' at the end. "
         "Call it at every step change; it's cheap and read-only for everything else (doesn't touch Jira or git). Step "
         "ids come from the user's flows (the result lists them if yours isn't one). Pass key (e.g. the ticket key) if "
-        "you're not a delegated subagent."
+        "you're not a delegated subagent. Once you open your PR, pass pr (e.g. '#42') so the card links it."
     ),
     "parameters": {
         "type": "object",
@@ -66,6 +66,8 @@ STAGE = {
             "stage": {"type": "string", "description": "Step id, lowercase, e.g. coding, self_review, ci, in_review, fixing, done."},
             "key": {"type": "string", "description": "Optional card key (e.g. ABC-123 or #42). Defaults to the key in your task."},
             "note": {"type": "string", "description": "Optional short note, e.g. 'PR #42 open' (max 200 chars)."},
+            "pr": {"type": "string", "description": "Optional: the PR you opened for this card (42, #42 or its link). "
+                   "Pass it once the PR exists so your card shows the right PR, not one merely mentioned in your brief."},
         },
         "required": ["stage"],
     },
@@ -93,7 +95,8 @@ def _note(args):
 def _stage(args, task_id=None):
     # task_id is the calling subagent's id (Hermes passes it to every tool handler); it maps the report
     # to the exact delegation task. A top-level agent has none and must pass key.
-    return {"ok": True, **agents.report_stage(args.get("stage", ""), args.get("key", ""), args.get("note", ""), task_id=task_id)}
+    return {"ok": True, **agents.report_stage(args.get("stage", ""), args.get("key", ""), args.get("note", ""), task_id=task_id,
+                                                pr=args.get("pr"))}
 
 
 def _wrap(fn, wants_task=False):
