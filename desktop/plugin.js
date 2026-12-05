@@ -12,6 +12,7 @@
  *    are gray ("interrupted"), and each card key shows only its newest run (earlier ones in the drawer).
  *    A dead run whose card's PR is open or merged is "superseded" (gray, in Done). Jobs from file job
  *    sources (e.g. a PR-fix bot) show as cards too: PR #, kind, started-ago, last log line, PR link.
+ *    Queue sources add waiting work (a JSON file, in order) to a step such as Queued: ready / waiting on #PR.
  * Asana tasks sit under Board and Focus. All data comes from the gateway via ctx.rest.
  */
 import { Button, Codicon, Input, PALETTE_AREA, ROUTES_AREA, SIDEBAR_NAV_AREA, host } from '@hermes/plugin-sdk'
@@ -20,7 +21,7 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'workboard'
 const PAGE = '/workboard'
-const VERSION = '0.4.0'
+const VERSION = '0.4.1'
 const CHANGELOG = 'https://github.com/bradonf333/hermes-workboard/blob/main/CHANGELOG.md'
 const POLL_MS = 2 * 60 * 1000
 const FRESH_MS = 24 * 60 * 60 * 1000 // notes/moves younger than this glow
@@ -413,11 +414,39 @@ function AgentCard({ a, onOpen }) {
   })
 }
 
+/** A queued item from a queue source: key (link), title, epic, points, ready / waiting on #PR (links). */
+function QueueCard({ q }) {
+  const link = (url, label, attrs = {}) => url
+    ? jsx('span', { ...attrs, title: url, onClick: e => { e.stopPropagation(); openUrl(url) }, style: { cursor: 'pointer', textDecoration: 'underline', textUnderlineOffset: 2 }, children: label })
+    : jsx('span', { ...attrs, children: label })
+  return jsxs('div', {
+    'data-queue-item': q.key, 'data-gray': q.gray ? 'yes' : 'no', 'data-ready': q.ready ? 'yes' : 'no',
+    title: q.gray ? 'Waiting on a PR that is still open' : undefined,
+    style: { background: 'var(--ui-bg-elevated)', border: S.border, borderLeft: `3px solid ${q.gray ? GRAY : q.ready ? OK : 'var(--ui-stroke-secondary)'}`, borderRadius: 8, padding: '8px 10px', fontSize: 12.5, opacity: q.gray ? 0.55 : 1 },
+    children: [
+      jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 }, children: [
+        jsx('span', { style: { color: q.gray ? GRAY : JIRA, fontWeight: 600 }, children: link(q.key_url, q.key, { 'data-key-link': q.key_url || '' }) }),
+        jsx('span', { style: { flex: 1 } }),
+        q.points != null && jsx('span', { 'data-points': true, style: S.count, children: String(q.points) })
+      ] }),
+      jsx('div', { style: { color: 'var(--ui-text-primary)', lineHeight: 1.35, marginTop: 5, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }, children: q.title }),
+      jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 6, alignItems: 'center' }, children: [
+        q.epic && jsx('span', { 'data-epic': true, style: { fontSize: 10.5, padding: '1px 6px', borderRadius: 4, background: `color-mix(in srgb, ${JIRA} 18%, transparent)`, color: 'var(--ui-text-secondary)', maxWidth: '100%', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }, children: q.epic }),
+        q.ready
+          ? jsx(Chip, { tone: 'ok', 'data-ready-chip': true, children: 'ready' })
+          : jsxs('span', { 'data-waiting': true, style: { fontSize: 11, color: 'var(--ui-text-tertiary)' }, children: ['waiting on ', ...q.waiting_on.flatMap((w, i) => [i > 0 && ', ', link(w.url, w.label, { 'data-wait-link': w.label, 'data-pr-state': w.state || '' })]).filter(Boolean)] })
+      ] })
+    ]
+  })
+}
+
 function AgentsView({ data, error, onOpen }) {
   const flows = data?.flows || []
+  const queue = data?.queue || []
   const counts = useMemo(() => {
     const m = {}
     for (const a of data?.agents || []) m[a.flow] = (m[a.flow] || 0) + 1
+    for (const q of data?.queue || []) m[q.flow] = (m[q.flow] || 0) + 1
     return m
   }, [data])
   // Flows with agents first; the catch-all "Other agents" only when something landed there.
@@ -448,22 +477,25 @@ function AgentsView({ data, error, onOpen }) {
           children: [f.label, jsx('span', { style: S.faint, children: counts[f.id] || 0 })]
         }, f.id))
       }),
-      data.agents.length === 0 && jsxs('div', {
+      data.agents.length === 0 && queue.length === 0 && jsxs('div', {
         'data-agents-empty': true,
         style: { ...S.muted, fontSize: 13, padding: '30px 8px', textAlign: 'center' },
         children: [jsx('div', { style: { fontSize: 15, color: 'var(--ui-text-secondary)', marginBottom: 6 }, children: 'No agents running' }),
           `When Hermes delegates work to agents, they show up here in your flow's steps. Finished agents stay for ${data.finished_hours}h.`]
       }),
-      data.agents.length > 0 && flow && jsx('div', {
+      (data.agents.length > 0 || queue.length > 0) && flow && jsx('div', {
         style: { display: 'flex', gap: 10, minHeight: 360, flex: 1, overflowX: 'auto' },
         children: flow.stages.map(st => {
           const cards = list.filter(a => a.stage === st.id)
+          const queued = queue.filter(q => q.flow === flow.id && q.stage === st.id).sort((a, b) => a.order - b.order)
+          const notes = (data.queue_sources || []).filter(s => s.flow === flow.id && s.stage === st.id && s.error)
           return jsxs('div', {
             'data-stage': st.id,
             style: { ...S.column, minWidth: 160, boxSizing: 'border-box' },
             children: [
-              jsxs('div', { style: { ...S.section, padding: '2px 2px 8px' }, children: [st.label, jsx('span', { style: { flex: 1 } }), jsx('span', { style: S.count, children: cards.length })] }),
-              jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, overflowY: 'auto', minHeight: 0 }, children: cards.map(a => jsx(AgentCard, { a, onOpen }, a.id)) })
+              jsxs('div', { style: { ...S.section, padding: '2px 2px 8px' }, children: [st.label, jsx('span', { style: { flex: 1 } }), jsx('span', { style: S.count, children: cards.length + queued.length })] }),
+              ...notes.map(s => jsx('div', { 'data-queue-note': s.id, title: `${s.label}: ${s.error}`, style: { ...S.faint, fontSize: 11, padding: '0 2px 6px' }, children: `${s.label}: queue file unreadable` }, s.id)),
+              jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, overflowY: 'auto', minHeight: 0 }, children: [...cards.map(a => jsx(AgentCard, { a, onOpen }, a.id)), ...queued.map(q => jsx(QueueCard, { q }, `${q.source}:${q.key}`))] })
             ]
           }, st.id)
         })
@@ -608,6 +640,25 @@ function FlowsPanel({ data, onClose }) {
           }, st.id))
         ]
       }, f.id)),
+      jsxs('div', { 'data-queue-sources': true, style: { margin: '14px 0 10px' }, children: [
+        jsx('div', { style: { fontWeight: 600, color: 'var(--ui-text-primary)', marginBottom: 4 }, children: 'Queue sources' }),
+        jsx('div', { style: { ...S.muted, fontSize: 11.5, marginBottom: 6, lineHeight: 1.5 }, children: 'Work waiting to start, read from a JSON file in order and shown in one step. Items an agent or job already works on are hidden. Setting: queue_sources.' }),
+        !(data?.queue_sources?.length) && jsx('div', { style: { ...S.faint, fontSize: 11.5 }, children: 'None configured.' }),
+        ...(data?.queue_sources || []).map(s => jsxs('div', {
+          'data-queue-source-row': s.id,
+          style: { border: S.border, borderRadius: 8, padding: 8, margin: '4px 0', background: 'color-mix(in srgb, var(--ui-bg-secondary) 45%, transparent)' },
+          children: [
+            jsxs('div', { style: { display: 'flex', gap: 8, alignItems: 'baseline' }, children: [
+              jsx('span', { style: { color: 'var(--ui-text-primary)', flex: 1 }, children: s.label }),
+              jsx('span', { 'data-queue-counts': s.id, style: { ...S.faint, fontSize: 11 }, children: `${s.shown} shown · ${s.items} in file` }),
+              jsx('code', { style: { fontSize: 11, ...S.muted }, children: s.id })
+            ] }),
+            jsx('div', { style: { fontFamily: MONO, fontSize: 10.5, ...S.faint, marginTop: 3, wordBreak: 'break-all' }, children: s.path }),
+            jsx('div', { style: { ...S.faint, fontSize: 11, marginTop: 2 }, children: `→ ${s.flow} / ${s.stage}${s.updated ? ` · updated ${ago(s.updated)}` : ''}${s.skipped ? ` · ${s.skipped} bad item(s) skipped` : ''}` }),
+            s.error && jsx('div', { 'data-queue-error': s.id, style: { color: RED, fontSize: 11.5, marginTop: 3 }, children: s.error })
+          ]
+        }, s.id))
+      ] }),
       jsxs('div', { 'data-job-sources': true, style: { margin: '14px 0 10px' }, children: [
         jsx('div', { style: { fontWeight: 600, color: 'var(--ui-text-primary)', marginBottom: 4 }, children: 'Job sources' }),
         jsx('div', { style: { ...S.muted, fontSize: 11.5, marginBottom: 6, lineHeight: 1.5 }, children: 'External jobs read from files (a lock while running, a status line, a log per job), shown as cards in the step each source names. Setting: job_sources.' }),
@@ -646,7 +697,7 @@ function WhatsNew({ onDismiss }) {
     style: { display: 'flex', alignItems: 'center', gap: 10, margin: '10px 16px 0', padding: '8px 12px', borderRadius: 8, fontSize: 12.5, background: `color-mix(in srgb, ${JIRA} 14%, transparent)`, color: 'var(--ui-text-secondary)' },
     children: [
       jsx(Codicon, { name: 'sparkle', size: 14 }),
-      jsxs('span', { style: { flex: 1 }, children: [jsx('b', { children: `Workboard ${VERSION}: ` }), 'dead runs step aside once a newer run exists or the card\'s PR is open or merged ("superseded"), PR titles name their card, and external jobs (file job sources, e.g. a PR-fix bot) show on the board and count as running. New settings: job_sources, pr_lookup.'] }),
+      jsxs('span', { style: { flex: 1 }, children: [jsx('b', { children: `Workboard ${VERSION}: ` }), 'queue sources: a JSON file of work waiting to start shows in order in a step like Queued, marked ready or "waiting on #620" (gray while that PR is open), with "N queued" in the header. 0.4.0 added superseded dead runs, PR-title cards and file job sources.'] }),
       jsx(Button, { size: 'sm', variant: 'ghost', onClick: () => openUrl(CHANGELOG), children: 'Changelog' }),
       jsx(Button, { size: 'sm', variant: 'ghost', onClick: onDismiss, children: 'Dismiss' })
     ]
@@ -814,6 +865,7 @@ function Workboard() {
           jsx('div', { style: { fontSize: 15, fontWeight: 600, color: 'var(--ui-text-primary)' }, children: 'Workboard' }),
           data && shownView !== 'agents' && jsx('span', { style: { ...S.muted, fontSize: 12 }, children: `${data.board.name} · ${data.cards.length} tickets · updated ${ago(data.fetched_at)}` }),
           agentsHeader && jsx('span', { 'data-agents-summary': true, style: { ...S.muted, fontSize: 12 }, children: agentsHeader }),
+          agentsHeader && ag.data?.queued > 0 && jsx('span', { 'data-queued-count': ag.data.queued, style: { ...S.muted, fontSize: 12, marginLeft: -8 }, title: 'Items waiting in your queue sources', children: `· ${ag.data.queued} queued` }),
           agentsHeader && quietCount > 0 && jsx('span', { 'data-quiet-count': quietCount, style: { ...S.faint, fontSize: 12, marginLeft: -8 }, children: `· ${quietCount} quiet` }),
           agentsHeader && interruptedCount > 0 && jsx('span', { 'data-interrupted-count': interruptedCount, style: { ...S.faint, fontSize: 12, marginLeft: -8 }, title: 'Runs that stopped when Hermes restarted', children: `· ${interruptedCount} interrupted` }),
           jsx('span', { style: { flex: 1 } }),

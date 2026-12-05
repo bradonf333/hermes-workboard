@@ -918,6 +918,8 @@ def agents(now: datetime | None = None) -> dict:
            "live": live_subagents() if in_proc else None, "proc_start": process_start_time() if in_proc else None,
            "source_errors": []}
     srcs = sources.job_sources(ctx["source_errors"])
+    qsrcs = sources.queue_sources(ctx["source_errors"])
+    queues = [(q, sources.read_queue(q["path"])) for q in qsrcs]
     entries, errors = [], []
     try:
         dirs = [d for d in root.iterdir() if d.is_dir()] if root.is_dir() else []
@@ -986,6 +988,9 @@ def agents(now: datetime | None = None) -> dict:
     refs += [(repo_of(a["pr"][1:], a), a["pr"][1:]) for a in runs if a["pr"] and a["key"] in dead_keys]
     for s, got in collected:
         refs += [(repo_of(j["pr"], None, s["repo"]), j["pr"]) for j in got["jobs"]]
+    for q, qd in queues:  # queue items waiting on PRs (only when the source grays them)
+        if q["gray_while_pr_open"]:
+            refs += [(repo_of(w["n"], None, q["repo"]), w["n"]) for it in qd["items"] for w in it["waiting_on"] if w["kind"] == "pr"]
     refs = [r for r in refs if r[0]]
     pr_info = sources.lookup_prs(refs) if refs else {}
 
@@ -1054,6 +1059,40 @@ def agents(now: datetime | None = None) -> dict:
         return None
 
     out = group_runs(all_runs, card_pr)
+    # Queue items: hidden once any agent/job that isn't interrupted (running or finished in the window) has the key.
+    busy = {a["key"] for a in all_runs if a["keyed"] and not a["interrupted"]}
+    flow_by_id = {f["id"]: f for f in fl}
+    queue, q_status = [], []
+    for q, qd in queues:
+        err = qd["error"]
+        f = flow_by_id.get(q["flow"])
+        if not err and not f:
+            err = f"flow '{q['flow']}' not found"
+        elif not err and q["stage"] not in [s["id"] for s in f["stages"]]:
+            err = f"step '{q['stage']}' isn't in the '{f['label']}' flow"
+        shown = 0
+        if not err:
+            for i, it in enumerate(qd["items"]):
+                if it["key"] in busy:
+                    continue
+                waits = []
+                for w in it["waiting_on"]:
+                    if w["kind"] == "pr":
+                        r = repo_of(w["n"], None, q["repo"])
+                        rec = info_for(w["n"], r)  # cached state, if any lookup fetched it
+                        waits.append({"kind": "pr", "label": w["label"], "url": sources.fill_url(q["pr_url"], "n", w["n"]),
+                                      "state": (rec or {}).get("state")})
+                    else:
+                        waits.append({"kind": "key", "label": w["label"], "url": sources.fill_url(q["key_url"], "key", w["label"])})
+                gray = q["gray_while_pr_open"] and any(w["kind"] == "pr" and w.get("state") == "OPEN" for w in waits)
+                queue.append({"source": q["id"], "flow": q["flow"], "stage": q["stage"], "order": i, "key": it["key"],
+                              "key_url": sources.fill_url(q["key_url"], "key", it["key"]), "title": it["title"],
+                              "epic": it["epic"], "points": it["points"], "waiting_on": waits, "ready": not waits,
+                              "gray": gray})
+                shown += 1
+        q_status.append({"id": q["id"], "label": q["label"], "flow": q["flow"], "stage": q["stage"], "path": q["path"],
+                         "items": len(qd["items"]), "shown": shown, "skipped": qd["skipped"], "updated": qd["updated"],
+                         "error": err})
     out = [{k: v for k, v in a.items() if not k.startswith("_")} for a in out]
     out.sort(key=lambda a: (a["finished"], a["started"]))
     return {
@@ -1065,6 +1104,7 @@ def agents(now: datetime | None = None) -> dict:
         "flows": [public_flow(f) for f in fl], "flow_errors": flow_errors,
         "job_sources": src_status, "source_errors": list(dict.fromkeys(ctx["source_errors"]))[:20],
         "pr_lookup": sources.pr_lookup_mode(),
+        "queue": queue, "queued": len(queue), "queue_sources": q_status,
         "agents": out,
         # Every run that is really running (an older run hidden behind a newer one still counts, and so do
         # file-source jobs); interrupted never.

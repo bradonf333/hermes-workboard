@@ -6,6 +6,8 @@
 2. **File job sources** (setting ``job_sources``, default empty = off): external jobs that leave files in a
    folder (a lock while running, a one-line status, a log per job) shown as cards on the Agents board. See
    ``clean_source`` for the fields and the README for an example.
+3. **Queue sources** (setting ``queue_sources``, default empty = off): a JSON file of work waiting to start,
+   shown in order as cards in one flow step. See ``clean_queue``.
 
 Nothing here writes outside the plugin's data dir, sends anything anywhere except ``gh``, or touches a job.
 """
@@ -351,12 +353,12 @@ def _cmdlines() -> list[str] | None:
 
 
 def process_running(pattern: str, pr: str, cmdlines: list[str] | None) -> bool:
-    """Is a process whose command line matches ``pattern`` (``{pr}`` = this PR number, whole number only)
-    running? False when processes can't be listed."""
+    """Is a process whose command line matches ``pattern`` (``{pr}`` = this PR number as a separate word, so
+    577 never matches inside a hash like ``f577a`` or a timestamp) running? False when processes can't be listed."""
     if not pattern or cmdlines is None:
         return False
     try:
-        rx = re.compile(pattern.replace("{pr}", rf"(?<!\d){re.escape(str(pr))}(?!\d)"))
+        rx = re.compile(pattern.replace("{pr}", rf"(?<![\w.]){re.escape(str(pr))}(?![\w.])"))
     except re.error:
         return False
     return any(rx.search(c) for c in cmdlines if c)
@@ -602,3 +604,154 @@ def collect_jobs(src: dict, ctx: dict) -> dict:
                      "state": state, "weak": weak, **info})
     err = "; ".join(errors[:3]) + (f" (+{len(errors) - 3} more)" if len(errors) > 3 else "") if errors else None
     return {"jobs": jobs, "running_prs": sorted(running, key=int), "error": err}
+
+
+
+# ---------------------------------------------------------------- queue sources (0.4.1)
+#
+# A JSON file listing work that is waiting to start, in start order:
+#   {"updated": "<ISO time>", "items": [{"key", "title", "epic", "points", "waiting_on": ["#620", "ABC-12"]}]}
+# Each item is a card in one flow step (e.g. Queued). Read-only, mtime-cached.
+
+MAX_QUEUE_ITEMS = 200
+MAX_QUEUE_BYTES = 2 * 1024 * 1024
+_queue_cache: dict = {}  # path -> ((mtime_ns, size), parsed)
+
+
+def _url_template(v, field: str) -> str | None:
+    v = str(v or "").strip()
+    return v if v.startswith(("https://", "http://")) and "{" + field + "}" in v else None
+
+
+def default_key_url() -> str | None:
+    """The configured Jira site's browse URL, when there is one."""
+    base = str(core._setting("jira_base_url") or "").strip()
+    if not base:
+        try:
+            base = (core._secret("JIRA_BASE_URL") or "").strip()
+        except Exception:
+            base = ""
+    base = base.rstrip("/")
+    return f"{base}/browse/{{key}}" if base.startswith("https://") else None
+
+
+def clean_queue(q, i: int, errors: list) -> dict | None:
+    """Fields: id, label, flow (flow id), stage (step id), path (~ expanded), key_url ('.../{key}', default the
+    Jira site), pr_url ('.../pull/{n}'), gray_while_pr_open (bool, needs pr_lookup)."""
+    where = f"queue source #{i + 1}"
+    if not isinstance(q, dict):
+        errors.append(f"{where}: not an object")
+        return None
+    qid = str(q.get("id") or "").strip()
+    if not SOURCE_ID_RE.match(qid):
+        errors.append(f"{where}: id must be lowercase letters, digits, _ or -")
+        return None
+    where = f"queue source '{qid}'"
+    path = str(q.get("path") or "").strip()
+    if not path:
+        errors.append(f"{where}: needs a path")
+        return None
+    out: dict = {"id": qid, "label": str(q.get("label") or qid)[:40], "path": os.path.expanduser(os.path.expandvars(path)),
+                 "flow": str(q.get("flow") or "").strip(), "stage": str(q.get("stage") or "").strip()}
+    for k, field in (("key_url", "key"), ("pr_url", "n")):
+        raw = q.get(k)
+        out[k] = _url_template(raw, field)
+        if raw not in (None, "") and not out[k]:
+            errors.append(f"{where}: {k} must be an http(s) URL containing {{{field}}}")
+    if not out["key_url"]:
+        out["key_url"] = default_key_url()
+    g = q.get("gray_while_pr_open", False)
+    out["gray_while_pr_open"] = g.strip().lower() in ("1", "true", "yes", "on") if isinstance(g, str) else bool(g)
+    m = PR_URL_RE.search((out["pr_url"] or "").replace("{n}", "1"))
+    out["repo"] = m[1] if m else None
+    return out
+
+
+def queue_sources(errors: list | None = None) -> list[dict]:
+    errors = [] if errors is None else errors
+    try:
+        raw = _raw_list("queue_sources")
+    except ValueError as e:
+        errors.append(str(e))
+        return []
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        errors.append("Setting 'queue_sources' must be a list of sources")
+        return []
+    out, seen = [], set()
+    for i, q in enumerate(raw):
+        c = clean_queue(q, i, errors)
+        if c and c["id"] in seen:
+            errors.append(f"queue source '{c['id']}': duplicate id")
+            continue
+        if c:
+            seen.add(c["id"])
+            out.append(c)
+    return out
+
+
+def _queue_item(it) -> dict | None:
+    """One item, or None when it has no usable key. Bad optional fields are dropped, not fatal."""
+    if not isinstance(it, dict):
+        return None
+    key = it.get("key")
+    if not isinstance(key, str) or not key.strip() or len(key.strip()) > 64:
+        return None
+    title = it.get("title")
+    epic = it.get("epic")
+    pts = it.get("points")
+    waits = []
+    for w in it.get("waiting_on") or [] if isinstance(it.get("waiting_on"), list) else []:
+        if isinstance(w, int) and not isinstance(w, bool) and w > 0:
+            waits.append({"kind": "pr", "n": str(w), "label": f"#{w}"})
+        elif isinstance(w, str) and re.fullmatch(r"#\d{1,9}", w.strip()):
+            n = str(int(w.strip()[1:]))
+            waits.append({"kind": "pr", "n": n, "label": f"#{n}"})
+        elif isinstance(w, str) and w.strip() and len(w.strip()) <= 64:
+            waits.append({"kind": "key", "label": w.strip()})
+    return {"key": key.strip(), "title": re.sub(r"\s+", " ", title).strip()[:200] if isinstance(title, str) else "",
+            "epic": re.sub(r"\s+", " ", epic).strip()[:80] if isinstance(epic, str) and epic.strip() else None,
+            "points": pts if isinstance(pts, (int, float)) and not isinstance(pts, bool) and pts >= 0 else None,
+            "waiting_on": waits}
+
+
+def read_queue(path: str) -> dict:
+    """{items (file order), updated, skipped, error}. Cached by mtime + size; never raises."""
+    p = Path(path)
+    try:
+        st = p.stat()
+    except OSError:
+        return {"items": [], "updated": None, "skipped": 0, "error": "queue file unreadable: not found"}
+    sig = (st.st_mtime_ns, st.st_size)
+    hit = _queue_cache.get(path)
+    if hit and hit[0] == sig:
+        return hit[1]
+    try:
+        if st.st_size > MAX_QUEUE_BYTES:
+            raise ValueError("file too big")
+        d = json.loads(p.read_text(encoding="utf-8-sig"))
+        if not isinstance(d, dict) or not isinstance(d.get("items"), list):
+            raise ValueError("no items list")
+        items, skipped, seen = [], 0, set()
+        for it in d["items"][:MAX_QUEUE_ITEMS]:
+            c = _queue_item(it)
+            if not c or c["key"] in seen:
+                skipped += 1
+                continue
+            seen.add(c["key"])
+            items.append(c)
+        up = d.get("updated")
+        res = {"items": items, "updated": up if isinstance(up, str) else None, "skipped": skipped, "error": None}
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        res = {"items": [], "updated": None, "skipped": 0, "error": f"queue file unreadable: {type(e).__name__}"}
+    _queue_cache[path] = (sig, res)
+    return res
+
+
+def fill_url(tpl: str | None, field: str, value: str) -> str | None:
+    if not tpl:
+        return None
+    from urllib.parse import quote
+
+    return tpl.replace("{" + field + "}", quote(str(value), safe=""))

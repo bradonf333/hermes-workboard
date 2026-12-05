@@ -1459,6 +1459,7 @@ def test_held_locks_reads_proc_locks_and_process_match(env):
         assert got is None
     pr = real.process_running
     assert pr(r"fix\.py.*{pr}", "620", ["python fix.py app 620 --x"]) and not pr(r"fix\.py.*{pr}", "62", ["python fix.py app 620"])
+    assert not pr(r"fix\.py.*{pr}", "577", ["python fix.py app 596 --_job af53f577ab --thread 1796.577"])  # inside a hash / a timestamp
     assert not pr(r"fix\.py.*{pr}", "620", None) and not pr("([{pr}", "620", ["x"])
 
 
@@ -1485,3 +1486,171 @@ def test_a_crashing_source_never_hides_the_others(env, monkeypatch):
     write_deleg(env.live, "deleg_1", [{"goal": "Build ABC-1", "idle": 1}])
     d_ = run(env)
     assert "#620" in by_key(d_) and "ABC-1" in by_key(d_) and "ZeroDivisionError" in d_["source_errors"][0]
+
+
+
+# ---------------------------------------------------------------- 0.4.1: queue sources
+
+
+def queue_file(env, items, name="queue.json", updated="2026-12-04T18:15:00-07:00", raw=None, mtime=None):
+    p = env.tmp / name
+    p.write_text(raw if raw is not None else json.dumps({"updated": updated, "items": items}))
+    if mtime is not None:
+        os.utime(p, (mtime, mtime))
+    return p
+
+
+QITEMS = [{"key": "ABC-12", "title": "Bid logic", "epic": "Bidding", "points": 3, "waiting_on": ["#620", "#613"]},
+          {"key": "ABC-15", "title": "Calls list", "epic": "Calls UI", "points": 3, "waiting_on": []},
+          {"key": "ABC-16", "title": "Live calls", "epic": "Calls UI", "points": 2, "waiting_on": ["ABC-15"]},
+          {"key": "ABC-11", "title": "Last", "points": 1.5}]
+
+
+def queue_on(env, path, **over):
+    q = {"id": "next", "label": "Next up", "flow": "code", "stage": "queued", "path": str(path),
+         "key_url": "https://jira.example.com/browse/{key}", "pr_url": "https://github.com/acme/app/pull/{n}"}
+    q.update(over)
+    env.settings["queue_sources"] = [q]
+    return q
+
+
+def test_queue_items_in_file_order_with_links_and_chips(env):
+    queue_on(env, queue_file(env, QITEMS))
+    d = run(env)
+    q = d["queue"]
+    assert [x["key"] for x in q] == ["ABC-12", "ABC-15", "ABC-16", "ABC-11"] and [x["order"] for x in q] == [0, 1, 2, 3]
+    a = q[0]
+    assert (a["flow"], a["stage"], a["title"], a["epic"], a["points"]) == ("code", "queued", "Bid logic", "Bidding", 3)
+    assert a["key_url"] == "https://jira.example.com/browse/ABC-12" and not a["ready"] and not a["gray"]
+    assert [(w["kind"], w["label"], w["url"]) for w in a["waiting_on"]] == [
+        ("pr", "#620", "https://github.com/acme/app/pull/620"), ("pr", "#613", "https://github.com/acme/app/pull/613")]
+    assert q[1]["ready"] and q[1]["waiting_on"] == []
+    assert q[2]["waiting_on"] == [{"kind": "key", "label": "ABC-15", "url": "https://jira.example.com/browse/ABC-15"}]
+    assert q[3]["epic"] is None and q[3]["points"] == 1.5
+    assert d["queued"] == 4 and d["queue_sources"][0]["shown"] == 4 and d["queue_sources"][0]["error"] is None
+    assert d["queue_sources"][0]["updated"] == "2026-12-04T18:15:00-07:00" and env.gh_calls == []
+
+
+def test_queue_key_url_defaults_to_the_jira_site(env, monkeypatch):
+    monkeypatch.setattr(env.core, "_secret", lambda name: "")
+    env.settings["jira_base_url"] = "https://acme.atlassian.net/"
+    q = queue_on(env, queue_file(env, QITEMS[:1]))
+    del q["key_url"]
+    assert run(env)["queue"][0]["key_url"] == "https://acme.atlassian.net/browse/ABC-12"
+    env.settings["jira_base_url"] = ""
+    assert run(env)["queue"][0]["key_url"] is None
+    monkeypatch.setattr(env.core, "_secret", lambda name: "https://env.atlassian.net" if name == "JIRA_BASE_URL" else "")
+    assert run(env)["queue"][0]["key_url"] == "https://env.atlassian.net/browse/ABC-12"
+
+
+def test_queue_missing_or_invalid_file_is_an_empty_column_with_a_note(env):
+    queue_on(env, env.tmp / "nope.json")
+    write_deleg(env.live, "deleg_1", [{"goal": "Build ABC-1", "idle": 1}])
+    d = run(env)
+    assert d["queue"] == [] and d["queued"] == 0 and "queue file unreadable" in d["queue_sources"][0]["error"]
+    assert "ABC-1" in by_key(d)
+    for raw in ("{not json", "[1, 2]", json.dumps({"items": "x"}), "\udcff" if False else "\x00\x01"):
+        queue_on(env, queue_file(env, [], name="bad.json", raw=raw, mtime=time.time() - len(raw)))
+        d = run(env)
+        assert d["queue"] == [] and d["queue_sources"][0]["error"].startswith("queue file unreadable"), raw
+
+
+def test_queue_bad_items_and_fields_are_skipped(env):
+    items = [{"key": "ABC-1", "title": 5, "epic": ["x"], "points": "three", "waiting_on": ["#7", 8, True, None, "", "#x1", {"a": 1}, "ABC-2"]},
+             {"title": "no key"}, "junk", {"key": ""}, {"key": "x" * 80}, {"key": "ABC-1", "title": "dupe"},
+             {"key": "ABC-3", "waiting_on": "not a list", "points": True}]
+    queue_on(env, queue_file(env, items))
+    d = run(env)
+    q = {x["key"]: x for x in d["queue"]}
+    assert list(q) == ["ABC-1", "ABC-3"] and d["queue_sources"][0]["skipped"] == 5
+    assert (q["ABC-1"]["title"], q["ABC-1"]["epic"], q["ABC-1"]["points"]) == ("", None, None)
+    assert [w["label"] for w in q["ABC-1"]["waiting_on"]] == ["#7", "#8", "#x1", "ABC-2"]
+    assert [w["kind"] for w in q["ABC-1"]["waiting_on"]] == ["pr", "pr", "key", "key"]
+    assert q["ABC-3"]["ready"] and q["ABC-3"]["points"] is None
+
+
+def test_queue_bad_config_reported(env):
+    p = queue_file(env, QITEMS)
+    env.settings["queue_sources"] = [{"id": "a", "flow": "nope", "stage": "queued", "path": str(p)},
+                                     {"id": "b", "flow": "code", "stage": "nope", "path": str(p)},
+                                     {"id": "c", "flow": "code", "stage": "queued"}, {"id": "Bad"}, "junk",
+                                     {"id": "d", "flow": "code", "stage": "queued", "path": str(p), "key_url": "ftp://x/{key}", "pr_url": "https://x/pull"}]
+    d = run(env)
+    st = {s["id"]: s for s in d["queue_sources"]}
+    assert "flow 'nope' not found" in st["a"]["error"] and "step 'nope'" in st["b"]["error"]
+    errs = " | ".join(d["source_errors"])
+    assert "'c': needs a path" in errs and "queue source #4" in errs and "queue source #5" in errs
+    assert "'d': key_url must be" in errs and "'d': pr_url must be" in errs
+    assert [x["source"] for x in d["queue"]] == ["d"] * 4 and d["queue"][0]["waiting_on"][0]["url"] is None
+    env.settings["queue_sources"] = "{{ bad"
+    assert "neither valid JSON nor YAML" in run(env)["source_errors"][0]
+
+
+def test_queue_hides_items_already_being_worked_on(env, monkeypatch):
+    started_at(env, monkeypatch, 15)
+    queue_on(env, queue_file(env, QITEMS))
+    write_deleg(env.live, "deleg_1", [{"goal": "Build ABC-12", "idle": 1}], started=NOW - timedelta(minutes=5))  # running
+    write_deleg(env.live, "deleg_2", [{"goal": "Build ABC-15", "status": "completed", "idle": 30}],
+                started=NOW - timedelta(minutes=60), completed=NOW - timedelta(minutes=30))  # finished in the window
+    write_deleg(env.live, "deleg_3", [{"goal": "Build ABC-16", "idle": 40}], started=NOW - timedelta(minutes=60))  # interrupted
+    d = run(env)
+    assert by_key(d)["ABC-16"]["interrupted"]
+    assert [x["key"] for x in d["queue"]] == ["ABC-16", "ABC-11"] and d["queued"] == 2
+    assert d["queue_sources"][0]["shown"] == 2 and d["queue_sources"][0]["items"] == 4
+
+
+def test_queue_hidden_by_a_job_too(env, monkeypatch):
+    d, src = job_source(env.tmp)
+    env.settings["job_sources"] = [src]
+    write_job(d, 620, "review", [(5, "pushed")], idle=1, result={"rc": 0})
+    gh_on(env, monkeypatch, {"620": ("OPEN", "ABC-12: bid logic")})
+    queue_on(env, queue_file(env, QITEMS))
+    assert "ABC-12" not in [x["key"] for x in run(env)["queue"]]
+
+
+def test_queue_gray_while_a_pr_is_open(env, monkeypatch):
+    queue_on(env, queue_file(env, QITEMS), gray_while_pr_open=True)
+    assert not run(env)["queue"][0]["gray"]  # lookups off: unknown, never gray
+    fake = gh_on(env, monkeypatch, {"620": ("OPEN", "ABC-9: x"), "613": ("MERGED", "ABC-8: y")}, repo=None)
+    q = run(env)["queue"]
+    assert q[0]["gray"] and [w["state"] for w in q[0]["waiting_on"]] == ["OPEN", "MERGED"]
+    assert fake.calls[0][fake.calls[0].index("--repo") + 1] == "acme/app"  # repo from the pr_url template
+    assert not q[1]["gray"] and not q[2]["gray"]  # ready / waiting on a key only
+    (env.core.data_dir() / "prs.json").unlink()
+    gh_on(env, monkeypatch, {"620": ("MERGED", "ABC-9: x"), "613": ("CLOSED", "ABC-8: y")}, repo=None)
+    assert not run(env)["queue"][0]["gray"]
+    (env.core.data_dir() / "prs.json").unlink()
+    gh_on(env, monkeypatch, {"620": (4, "boom"), "613": ("MERGED", "x")}, repo=None)
+    assert not run(env)["queue"][0]["gray"]  # a failed lookup never grays
+    (env.core.data_dir() / "prs.json").unlink()
+    queue_on(env, queue_file(env, QITEMS), gray_while_pr_open=False)
+    fake = gh_on(env, monkeypatch, {"620": ("OPEN", "x"), "613": ("OPEN", "y")}, repo=None)
+    assert not run(env)["queue"][0]["gray"] and fake.calls == []  # not asked: no lookups for the queue
+    jd, src = job_source(env.tmp, repo="acme/app")  # a job on #620 gets it looked up anyway
+    env.settings["job_sources"] = [src]
+    write_job(jd, 620, "review", [(5, "pushed")], idle=1, result={"rc": 0})
+    q = run(env)["queue"][0]
+    assert [c[3] for c in fake.calls] == ["620"] and q["waiting_on"][0]["state"] == "OPEN" and not q["gray"]  # still never gray
+
+
+def test_queue_file_cached_by_mtime(env, monkeypatch):
+    p = queue_file(env, QITEMS, mtime=time.time() - 100)
+    queue_on(env, p)
+    assert run(env)["queued"] == 4
+    reads = []
+    real = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: (reads.append(self.name), real(self, *a, **k))[1])
+    run(env)
+    assert "queue.json" not in reads  # unchanged: not re-read
+    queue_file(env, QITEMS[:2], mtime=time.time())
+    assert run(env)["queued"] == 2 and "queue.json" in reads
+
+
+def test_queue_header_count_and_defaults(env):
+    import yaml
+    schema = yaml.safe_load((ROOT / "plugin.yaml").read_text())["config_schema"]
+    assert schema["queue_sources"]["default"] == [] and env.src.queue_sources() == []
+    d = run(env)
+    assert d["queue"] == [] and d["queued"] == 0 and d["queue_sources"] == []
+    readme = (ROOT / "README.md").read_text()
+    assert all(k in readme for k in ("queue_sources", "gray_while_pr_open", "key_url", "waiting_on"))

@@ -24,6 +24,9 @@ it stands without opening Jira.
 - **External jobs on the board.** Jobs that run outside Hermes's delegation
   (a bot that fixes PR comments, a CI babysitter...) and leave files behind
   can show as cards too, in the step you choose. [More below](#file-job-sources).
+- **Your queue on the board.** A JSON file of work waiting to start shows in
+  order in a step like Queued: `ready`, or `waiting on #620` (gray while that
+  PR is open). [More below](#queue-sources).
 - **Asana** tasks assigned to you, sorted by due date, under both views
   (optional, collapsible).
 - **Ticket drawer.** Click a card for the description, subtasks and comments,
@@ -74,6 +77,7 @@ update the page.
 | PR lookups | `off` | `pr_lookup`: `gh` = read PR state and title with the GitHub CLI ([below](#pr-lookups-and-superseded-runs)) |
 | PR repository (owner/repo) | empty | `pr_repo`: for PR numbers seen without their repository |
 | File job sources | empty = off | `job_sources`: external jobs read from files ([below](#file-job-sources)) |
+| Queue sources | empty = off | `queue_sources`: work waiting to start, from a JSON file ([below](#queue-sources)) |
 
 Tokens are stored by Hermes as secrets (in `.env`), never shown to the page or
 the model.
@@ -384,7 +388,7 @@ JSON list; YAML text works too) or from a terminal:
 | `pr_from` | `status` | where a running job's PR number comes from: `status` (`#620` in the status, else the lock name), `lock` (lock name only), `log` (only logs + `process_pattern`) |
 | `result_file` | none | result file of a finished job: `{base}` = log name minus the `log_glob` ending, `{log}`, or the `log_regex` groups (`{pr}`, `{kind}`...). With it, a job that isn't running and has no result = interrupted |
 | `done_words` / `fail_words` | `["done", "stopped"]` / none | words in the status or last log line that mean finished / failed (when there's no result file) |
-| `process_pattern` | none | regex matched against running processes' command lines; `{pr}` = the PR number (whole number). A match = running |
+| `process_pattern` | none | regex matched against running processes' command lines; `{pr}` = the PR number as a separate word (never inside a hash or timestamp). A match = running |
 | `stage` | the flow's start step | step id for running jobs (e.g. `fixing`) |
 | `kind_labels` | none | rename kinds (`develop-a` → `develop`) |
 | `step_regex` | `^\[(?P<time>\d\d:\d\d:\d\d)\]\s*(?P<text>.*)$` | what a step line looks like (group `text` required, `time` optional) |
@@ -406,6 +410,59 @@ is finished: its result file decides done or failed, then `fail_words` /
 with its errors: a missing folder or a bad regex shows there and never hides
 the other sources or the agents.
 
+### Queue sources
+
+Keep a list of what should start next (by hand, or let an agent maintain it)
+and see it on the board, in order, in a step such as **Queued**. The file:
+
+```json
+{
+  "updated": "2026-12-04T18:15:00-07:00",
+  "items": [
+    {"key": "ABC-12", "title": "Bid logic in the ping endpoint", "epic": "Bidding", "points": 3, "waiting_on": ["#620", "#613"]},
+    {"key": "ABC-15", "title": "Calls list", "epic": "Calls UI", "points": 3, "waiting_on": []},
+    {"key": "ABC-16", "title": "Live calls", "epic": "Calls UI", "points": 3, "waiting_on": ["ABC-15"]}
+  ]
+}
+```
+
+The array order is the start order. Each item is a card: the key (linked),
+title, epic, points, and a green `ready` chip when `waiting_on` is empty,
+else `waiting on #620, #613` (PRs `#<n>` link to the PR, other entries to the
+tracker). An item is hidden while an agent or job that isn't interrupted
+(running, or finished within **Keep finished agents for**) has the same
+card key, so started work isn't listed twice. The header shows `· N queued`.
+
+```json
+[
+  {
+    "id": "next-up",
+    "label": "Next up",
+    "flow": "app",
+    "stage": "queued",
+    "path": "~/notes/queue.json",
+    "key_url": "https://yourcompany.atlassian.net/browse/{key}",
+    "pr_url": "https://github.com/acme/app/pull/{n}",
+    "gray_while_pr_open": true
+  }
+]
+```
+
+| Field | Default | |
+|---|---|---|
+| `id`, `label` | (id required) | lowercase id; label shown in ⚙ Flows |
+| `flow`, `stage` | (required) | the flow id and step id whose column shows the items |
+| `path` | (required) | the JSON file; `~` and `$VARS` are expanded |
+| `key_url` | your Jira site's `/browse/{key}` | link for keys (`{key}`) |
+| `pr_url` | none | link for `#<n>` entries (`{n}`); its `github.com/<owner>/<repo>` is also the repo for PR lookups |
+| `gray_while_pr_open` | false | gray an item while a PR it waits on is open (needs `pr_lookup: gh`; unknown = not gray) |
+
+The file is re-read whenever the agents refresh (every few seconds while
+the page is visible, and on **Refresh**), only when it changed. A missing or
+invalid file leaves the column empty with a small "queue file unreadable"
+note there and in **⚙ Flows**; items without a key are skipped (and counted),
+bad optional fields are dropped.
+
 **Split setup** (Desktop on one computer, gateway on another): the
 transcripts, the `agent_stage` store and job-source folders live on the
 gateway machine, which is where the panel's backend reads them, so the
@@ -417,7 +474,7 @@ Hermes checks installed plugins for updates daily; the Plugins tab then offers
 **Update** (or **Update all**). Your settings carry over, and new settings
 come with safe defaults. Auto-update never applies a release that adds tools
 (0.2.0 adds `agent_stage`), so that one needs your click. 0.4.0 adds
-settings (`pr_lookup`, `pr_repo`, `job_sources`), all off by default, so
+settings (`pr_lookup`, `pr_repo`, `job_sources`; 0.4.1 `queue_sources`), all off by default, so
 nothing changes until you set them; if auto-update doesn't pick it up, click
 Update. If Desktop runs on a
 different computer than the gateway, Update refreshes only the gateway's copy:

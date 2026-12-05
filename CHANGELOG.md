@@ -2,6 +2,26 @@
 
 All notable changes to Workboard for Hermes. Newest on top.
 
+## 0.4.1 (2026-12-04)
+
+- **Queue sources** (new setting `queue_sources`, default empty = off): a
+  JSON file listing work waiting to start (`{"updated", "items": [{"key",
+  "title", "epic", "points", "waiting_on": ["#620", "ABC-12"]}]}`, in start
+  order) shows as cards in the flow step you pick (e.g. Queued), in file
+  order: the key (linked to your tracker), title, epic, points, and either a
+  green `ready` chip or `waiting on #620, #613` with links. With
+  `gray_while_pr_open` (and `pr_lookup: gh`), an item is gray while a PR it
+  waits on is still open; a failed lookup never grays it.
+- An item disappears from the queue once an agent or job that isn't
+  interrupted (running, or finished within the window) has its key.
+- Fix (job sources): a `process_pattern`'s `{pr}` could match the PR number
+  inside another job's hash or timestamp (`577` in `…f577a…`), so a finished
+  PR looked running. `{pr}` now only matches as a separate word.
+- The header adds `· N queued`. The file is re-read whenever the agents
+  refresh (cached by modification time). A missing or broken file shows a
+  small "queue file unreadable" note in its column and in **⚙ Flows**; bad
+  items are skipped and counted.
+
 ## 0.4.0 (2026-12-04)
 
 - **Dead runs step aside.** An interrupted run no longer lingers on its card

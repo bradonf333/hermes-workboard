@@ -1,6 +1,6 @@
 name: workboard
 label: Workboard
-version: 0.4.0
+version: 0.4.1
 author: Bradon Fredrickson
 homepage: https://github.com/bradonf333/hermes-workboard
 license: MIT
@@ -126,6 +126,14 @@ config_schema:
       External jobs that leave files in a folder (a lock while running, a one-line status, a log per job), shown as
       cards in a flow step and counted as running. JSON list: [{"id", "label", "dir", "log_glob", "log_regex" (named
       group pr), "lock_glob", "status_glob", "stage", ...}]. Empty = off. See the README.
+  queue_sources:
+    type: list
+    default: []
+    label: Queue sources
+    description: >
+      Work waiting to start, read from a JSON file ({"updated", "items": [{"key", "title", "epic", "points",
+      "waiting_on": ["#620"]}]}, in start order) and shown as cards in one flow step. JSON list: [{"id", "flow",
+      "stage", "path", "key_url", "pr_url", "gray_while_pr_open"}]. Empty = off. See the README.
 provides_tools:
   - workboard_board
   - workboard_note
